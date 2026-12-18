@@ -1,0 +1,15 @@
+Boost.Locale 1.84 passes include/boost/locale.hpp to
+source_group(TREE .../include/boost/locale), which newer CMake releases
+reject because the file is not inside that directory. Later Boost
+releases exclude the file from the list; do the same here.
+
+--- a/libs/locale/CMakeLists.txt
++++ b/libs/locale/CMakeLists.txt
+@@ -227,6 +227,7 @@
+ list(FILTER sources_src INCLUDE REGEX "^src/")
+ set(sources_inc ${sources})
+ list(FILTER sources_inc EXCLUDE REGEX "^src/")
++list(FILTER sources_inc EXCLUDE REGEX "include/boost/locale\\.hpp$")
+ source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src/boost/locale" PREFIX "sources" FILES ${sources_src})
+ source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/include/boost/locale" PREFIX "headers" FILES ${sources_inc})
+ source_group("headers" FILES "include/boost/locale.hpp")
