@@ -35,7 +35,7 @@ available as an MCP tool. The road there is staged: see [ROADMAP.md](ROADMAP.md)
 | [SPEC.md](SPEC.md) | Architecture, transport, tool catalogue, safety model |
 | [ROADMAP.md](ROADMAP.md) | Stages, what each one delivers, open questions |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Project rules: branches, upstream sync, code and review rules |
-| [SECURITY.md](SECURITY.md) | Threat model and how to report a problem |
+| [SECURITY.md](../SECURITY.md) | Threat model and how to report a problem |
 
 ## Licence
 

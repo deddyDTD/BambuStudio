@@ -5,7 +5,7 @@ its section of the specification matches the code.
 
 | Stage | Delivers | Tools |
 |---|---|---|
-| 0 | Fork builds unchanged on the upstream workflows; server skeleton, token, Preferences switch | `app_status` |
+| 0 | Fork builds unchanged on the upstream workflows; **the unmodified build is tested against a real printer** (plugin loads, printers are listed, a job can be sent); server skeleton, token, Preferences switch | `app_status` |
 | 1 | The assistant can see: project, plates, objects, settings, a rendered view | 3.1, read half of 3.2 |
 | 2 | The assistant can change settings and presets | write half of 3.2 |
 | 3 | The assistant can build a plate: import, transform, arrange, orient | 3.3 |
@@ -20,7 +20,7 @@ its section of the specification matches the code.
    application with the publisher of the plugin when the application is signed, and loads the
    plugin without that comparison when it is not (`NetworkAgent::initialize_network_module`).
    Whether the plugin itself accepts every operation from a third-party build is not visible in
-   the source and must be tested on a real printer. Stages 6 and 7 depend on the answer.
+   the source and must be tested on a real printer. Direct printing is the point of the project, so this test is part of stage 0, before any MCP code is written.
 2. **Printer-side authorisation.** What a third-party build may send depends on printer
    firmware and on the mode the printer is in (cloud, LAN, developer mode). To be checked
    against Bambu Lab's current documentation before stage 6 is designed in detail.

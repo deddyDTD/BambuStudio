@@ -1,6 +1,6 @@
 # Specification
 
-Version 0.1 (draft). Based on a reading of upstream at tag v02.09.02.65.
+Version 0.1 (draft). Based on a reading of upstream `master` at commit `e80c5de` (December 2026, after release v02.09.02.65).
 
 ## 1. Principles
 
