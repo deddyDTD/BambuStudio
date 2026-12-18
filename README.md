@@ -1,3 +1,5 @@
+> **This is an independent fork, not an official Bambu Lab release.** It adds a built-in MCP server so that AI assistants can drive the slicer. Status: specification stage. See [mcp/README.md](mcp/README.md).
+
 ![image](https://user-images.githubusercontent.com/106916061/179006347-497d24c0-9bd6-45b7-8c49-d5cc8ecfe5d7.png)
 # BambuStudio
 Bambu Studio is a cutting-edge, feature-rich slicing software.  

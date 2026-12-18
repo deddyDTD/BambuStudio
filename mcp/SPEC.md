@@ -1,0 +1,134 @@
+# Specification
+
+Version 0.1 (draft). Based on a reading of upstream at tag v02.09.02.65.
+
+## 1. Principles
+
+1. **One code path.** A tool calls the same function the window calls. No second slicing or
+   project logic lives in the MCP layer.
+2. **Off by default.** The server starts only when the user turns it on in Preferences.
+3. **Local only.** It listens on the loopback interface and requires a token.
+4. **Read before write.** Every stage ships its read tools first.
+5. **Physical actions need a person.** Starting, pausing or stopping a print asks for a
+   confirmation in the window unless the user has explicitly switched that off.
+6. **Small footprint on upstream.** New code lives in its own folder and touches upstream
+   files in as few lines as possible, so that syncing stays cheap.
+
+## 2. Architecture
+
+```
+AI client  <--MCP (Streamable HTTP, 127.0.0.1)-->  McpServer  -->  UI thread  -->  Plater / presets / device
+```
+
+- **Location.** New folder `src/slic3r/GUI/Mcp/`. Upstream files change only to start and
+  stop the server and to add the Preferences entry.
+- **Transport.** MCP Streamable HTTP on `127.0.0.1`. The application already embeds a
+  Boost.Asio HTTP listener (`src/slic3r/GUI/HttpServer.hpp`, loopback, used for the login
+  callback); the MCP server follows the same pattern on its own port and does not reuse that
+  listener. Default port to be chosen; it is configurable.
+- **Threading.** Requests arrive on the server thread. Every call that touches the project,
+  the scene or the presets is posted to the wxWidgets UI thread and the request waits for
+  the result. Long operations (slicing, sending) return a job id and are polled.
+- **Authentication.** A random token is generated when the server is first enabled, stored in
+  the application's own configuration and shown in Preferences for the user to copy into the
+  client. Requests without it are refused. The `Origin` header is checked.
+- **Headless use.** The existing command line already slices and exports without a window
+  (`--slice`, `--arrange`, `--orient`, `--load_settings`, `--load_filaments`, `--export_3mf`,
+  `--export_slicedata`, `--info` and others). A later stage may expose the same tools from a
+  windowless process; the first target is the running window.
+
+## 3. Tool catalogue
+
+Names are provisional. "R" reads, "W" changes the project, "P" acts on a printer.
+
+### 3.1 Application and project (R)
+
+| Tool | Returns |
+|---|---|
+| `app_status` | version, open project, selected printer/process/filament presets, busy state |
+| `project_info` | plates, objects, parts, instances, filaments in use, unsaved changes |
+| `plate_list` / `plate_info` | per plate: objects, bed type, print sequence, slice state |
+| `object_info` | size, volume, transform, per-object overrides, painted data present or not |
+| `view_render` | PNG of a plate or object from a chosen camera, for the model to look at |
+
+### 3.2 Settings (R, then W)
+
+Upstream defines about 620 configuration options in `src/libslic3r/PrintConfig.cpp`, each with
+type, label, tooltip, limits and enumeration values. The MCP layer generates its option
+catalogue from those definitions instead of listing options by hand, which is what makes
+"every parameter" reachable and keeps it in step with upstream.
+
+| Tool | Purpose |
+|---|---|
+| `option_search` / `option_describe` | find an option by word; type, unit, range, allowed values |
+| `config_get` | effective value at a scope: printer, process, filament, plate, object, part, layer range |
+| `config_set` | change values at a scope; returns what changed and any validation message |
+| `preset_list` / `preset_select` | printer, process and filament presets; user presets included |
+| `preset_save` | save the current modified settings as a user preset |
+
+### 3.3 Scene editing (W)
+
+| Tool | Purpose |
+|---|---|
+| `project_open` / `project_new` / `project_save` | 3MF projects |
+| `model_import` | add STL, STEP, 3MF, OBJ files to a plate |
+| `object_transform` | move, rotate, scale, mirror |
+| `object_copies` / `object_delete` / `object_move_to_plate` | instances and plates |
+| `plate_add` / `plate_remove` / `plate_arrange` / `plate_orient` | plate handling, auto arrange, auto orient |
+| `undo` / `redo` | the window's own history |
+
+### 3.4 Filaments and colour (W)
+
+| Tool | Purpose |
+|---|---|
+| `filament_list` / `filament_set` | project filament slots: preset, colour, type |
+| `filament_remap` | replace one slot with another across the project ("red becomes yellow") |
+| `object_set_filament` | assign a slot to an object or a part |
+| `paint_fill` | colour by rule: whole object, by height range, by connected region |
+| `paint_gradient` | blend between two slots along an axis |
+
+`paint_gradient` is the least certain item. The colour painting tool in upstream carries
+gradient-related data (`GLGizmoMmuSegmentation`), but how far it can be driven without the
+mouse has not been studied yet. See the roadmap.
+
+### 3.5 Slicing and export (W)
+
+| Tool | Purpose |
+|---|---|
+| `slice_start` / `slice_status` | one plate or all; progress |
+| `slice_result` | time, filament use per slot, layer count, warnings and errors as shown in the window |
+| `export_gcode` / `export_3mf` | to a path the user has allowed |
+
+### 3.6 Printers (R, then P)
+
+| Tool | Purpose |
+|---|---|
+| `printer_list` / `printer_status` | bound printers, state, temperatures, current job |
+| `printer_filaments` | what is loaded: slots, material, colour, remaining amount when reported |
+| `print_check` | compare the sliced plate with the loaded filaments and report mismatches |
+| `print_send` | send a sliced plate with a slot mapping; asks for confirmation in the window |
+| `print_pause` / `print_resume` / `print_stop` | asks for confirmation in the window |
+
+These tools call the application's existing device layer, which in turn calls the
+closed-source network plugin. The fork adds no protocol of its own.
+
+### 3.7 Batch helper
+
+`queue_run` is not a tool of the server. A queue of twenty models is the client's job: it
+calls the tools above in a loop and applies the user's rules. The server stays simple.
+
+## 4. Safety model
+
+- Confirmation classes: **none** for R, **optional** for W (off by default, the window's undo
+  covers it), **required** for P (can be relaxed per printer by the user).
+- File access is limited to folders the user lists in Preferences.
+- Custom G-code fields can be read; writing them is a separate permission, off by default.
+- Every call is written to a local log with time, tool and outcome. Tokens and printer access
+  codes are never logged and never returned by any tool.
+- The server refuses to start if it cannot bind to loopback only.
+
+## 5. Out of scope
+
+- Cloud accounts, the model library, the store.
+- Any change to how the network plugin is loaded or verified.
+- A hosted or remote MCP endpoint.

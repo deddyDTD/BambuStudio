@@ -1,0 +1,32 @@
+# Roadmap
+
+Each stage ends with something a user can try. A stage is done when its tools have tests and
+its section of the specification matches the code.
+
+| Stage | Delivers | Tools |
+|---|---|---|
+| 0 | Fork builds unchanged on the upstream workflows; server skeleton, token, Preferences switch | `app_status` |
+| 1 | The assistant can see: project, plates, objects, settings, a rendered view | 3.1, read half of 3.2 |
+| 2 | The assistant can change settings and presets | write half of 3.2 |
+| 3 | The assistant can build a plate: import, transform, arrange, orient | 3.3 |
+| 4 | Slice, read the result, export | 3.5 |
+| 5 | Filament remap and per-object colour; then painting by rule | 3.4 |
+| 6 | Printer state and loaded filaments, read only | read half of 3.6 |
+| 7 | Send to printer, with confirmation | rest of 3.6 |
+
+## Open questions
+
+1. **Network plugin in a self-built binary.** Upstream compares the publisher of the
+   application with the publisher of the plugin when the application is signed, and loads the
+   plugin without that comparison when it is not (`NetworkAgent::initialize_network_module`).
+   Whether the plugin itself accepts every operation from a third-party build is not visible in
+   the source and must be tested on a real printer. Stages 6 and 7 depend on the answer.
+2. **Printer-side authorisation.** What a third-party build may send depends on printer
+   firmware and on the mode the printer is in (cloud, LAN, developer mode). To be checked
+   against Bambu Lab's current documentation before stage 6 is designed in detail.
+3. **Gradient colouring.** Whether a blend between two filaments can be produced by rule, and
+   what it means physically on a printer that switches filaments, needs a study of the
+   painting code and a test print.
+4. **Port and discovery.** Fixed default port or a port file in the configuration folder.
+5. **Build time.** The dependency build is long; the upstream workflows cache it. To be
+   measured on the first run in this fork.
