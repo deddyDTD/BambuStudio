@@ -98,6 +98,7 @@ struct Service::Impl
     ToolRegistry                       registry;
     std::unique_ptr<Protocol>          protocol;
     std::unique_ptr<Server>            server;
+    std::string                        token;
 };
 
 Service::Service() = default;
@@ -107,19 +108,32 @@ Service::~Service()
     stop();
 }
 
-void Service::start_if_enabled()
+Service &service()
 {
-    if (p)
-        return;
+    static Service instance;
+    return instance;
+}
 
+void Service::apply_settings()
+{
+    const AppConfig *config  = wxGetApp().app_config;
+    const bool       enabled = config != nullptr && config->get(ConfigEnabled) == "true";
+    if (enabled && !p)
+        start();
+    else if (!enabled && p)
+        stop();
+}
+
+void Service::start()
+{
+    m_last_error.clear();
     AppConfig *config = wxGetApp().app_config;
-    if (config == nullptr || config->get(ConfigEnabled) != "true")
-        return;
 
     std::string token = config->get(ConfigToken);
     if (token.size() < 2 * TokenRandomBytes) {
         token = generate_token();
         if (token.empty()) {
+            m_last_error = "Cannot generate an access token.";
             BOOST_LOG_TRIVIAL(error) << "MCP: cannot generate an access token, the server stays off";
             return;
         }
@@ -145,10 +159,12 @@ void Service::start_if_enabled()
 
     std::string error;
     if (!impl->server->start(server_config, error)) {
+        m_last_error = error;
         BOOST_LOG_TRIVIAL(error) << "MCP: " << error;
         return;
     }
-    p = std::move(impl);
+    impl->token = token;
+    p           = std::move(impl);
 }
 
 void Service::stop()
@@ -163,6 +179,15 @@ void Service::stop()
 bool Service::is_running() const
 {
     return p != nullptr && p->server != nullptr && p->server->is_running();
+}
+
+bool Service::connection_info(std::string &url, std::string &token) const
+{
+    if (!is_running())
+        return false;
+    url   = "http://127.0.0.1:" + std::to_string(p->server->port()) + Server::EndpointPath;
+    token = p->token;
+    return true;
 }
 
 } // namespace Mcp

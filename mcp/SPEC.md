@@ -42,14 +42,15 @@ AI client  <--MCP (Streamable HTTP, 127.0.0.1)-->  McpServer  -->  UI thread  --
 
 ### 2.1 Current state of the implementation
 
-The server is implemented up to the first tool. Until the Preferences entry exists it is
-switched on by hand, with the application closed, in the `app` section of the application
-configuration file (`BambuStudio.conf` in the application data folder):
+The server is implemented up to the first tool. It is switched on and off in Preferences
+("Enable the MCP server for AI assistants"), which takes effect at once and offers to copy
+the connection settings for a client. The settings live in the `app` section of the
+application configuration file (`BambuStudio.conf` in the application data folder):
 
 | Key | Value |
 |---|---|
-| `mcp_server_enabled` | `true` to start the server with the main window. Default: absent, server off |
-| `mcp_server_port` | port as a string, 1024 to 65535. Default `17381` |
+| `mcp_server_enabled` | `true` to run the server. Default: absent, server off |
+| `mcp_server_port` | port as a string, 1024 to 65535. Default `17381`. No Preferences entry: edit the file with the application closed |
 | `mcp_server_token` | written by the application on the first start with the server enabled |
 
 The endpoint is `http://127.0.0.1:<port>/mcp`. Every request needs the header

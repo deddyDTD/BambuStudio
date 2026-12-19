@@ -478,6 +478,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/UserManager.cpp
     GUI/HttpServer.hpp
     GUI/HttpServer.cpp
+    GUI/Mcp/McpPreferences.hpp
+    GUI/Mcp/McpPreferences.cpp
     GUI/Mcp/McpProtocol.hpp
     GUI/Mcp/McpProtocol.cpp
     GUI/Mcp/McpServer.hpp

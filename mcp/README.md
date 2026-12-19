@@ -6,8 +6,8 @@ assistant can drive the slicer the way a person does: open projects, place and e
 read and change every setting, slice, export, and hand a job to a printer.
 
 **Status: stage 0 in progress.** The server skeleton exists (`src/slic3r/GUI/Mcp/`) with one
-tool, `app_status`. It is off by default and has no Preferences entry yet: see
-[SPEC.md](SPEC.md), section 2.1, for how to turn it on. Nothing else is implemented.
+tool, `app_status`. It is off by default and is turned on in Preferences: see
+[SPEC.md](SPEC.md), section 2.1. Nothing else is implemented.
 
 ## What this is not
 

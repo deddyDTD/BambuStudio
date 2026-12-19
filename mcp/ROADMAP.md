@@ -23,8 +23,8 @@ its section of the specification matches the code.
   workflow `mcp_build_windows.yml` builds Windows x64 alone.
 - Stage 0, printer test: **not done yet.** The owner of the fork chose to start the server
   skeleton first. Nothing up to stage 5 depends on the outcome; stages 6 and 7 do.
-- Stage 0, skeleton: server, token and `app_status` are written. The Preferences switch is
-  still missing.
+- Stage 0, skeleton: server, token, `app_status` and the Preferences switch are written.
+  Not yet tried against the running window.
 
 ## Open questions
 
