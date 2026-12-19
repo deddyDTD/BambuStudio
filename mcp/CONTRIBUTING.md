@@ -32,8 +32,8 @@ python3 mcp/tests/test_core.py ./core_test_server
 
 Code that touches the application (`McpService` and the tool files) can only be checked in a
 full build and by calling the tools against the running window. On Windows, with the
-application running and the server switched on, `mcp/tests/live_check.ps1` calls every
-read-only tool and prints one line per tool. It reads the port and the token from the
+application running and the server switched on, `mcp/tests/live_check.ps1` calls the tools
+that change nothing in the project and prints one line per tool. It reads the port and the token from the
 configuration file of the running application and never prints the token.
 
 ## Tool design

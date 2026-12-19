@@ -1,5 +1,5 @@
-# Calls every read-only tool of the MCP server of a running Bambu Studio and
-# prints one line per tool. The token is read from the configuration file of
+# Calls the tools of the MCP server of a running Bambu Studio that change
+# nothing in the project, and prints one line per tool. The token is read from the configuration file of
 # the running application and is never printed.
 #
 # Usage: start the application, switch the MCP server on in Preferences, then
@@ -73,6 +73,9 @@ $null = Invoke-Tool 'config_get' @{ scope = 'printer'; keys = @('printable_area'
 $null = Invoke-Tool 'config_get' @{ scope = 'filament'; filament = 1; keys = @('filament_type', 'nozzle_temperature') }
 $null = Invoke-Tool 'config_get' @{ scope = 'project' }
 $null = Invoke-Tool 'config_get' @{ scope = 'plate'; plate = 1 }
+$null = Invoke-Tool 'file_list' $empty
+$null = Invoke-Tool 'slice_status' $empty
+$null = Invoke-Tool 'view_render' @{ plate = 1; size = 256 }
 
 if ($script:failed -gt 0) { Write-Host ("{0} tool call(s) failed." -f $script:failed); exit 1 }
 Write-Host 'All tool calls answered.'

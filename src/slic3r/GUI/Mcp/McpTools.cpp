@@ -51,7 +51,7 @@ json app_status()
     Plater *plater = app.plater();
     if (plater == nullptr) {
         status["project"] = nullptr;
-        status["busy"]    = json{{"slicing", false}, {"closing", app.is_closing()}};
+        status["busy"]    = json{{"slicing", false}, {"job", false}, {"arranging", false}, {"loading", false}, {"closing", app.is_closing()}};
         return status;
     }
 
@@ -68,7 +68,11 @@ json app_status()
     project["current_plate"]   = plates.get_curr_plate_index() + 1;
     status["project"]          = std::move(project);
 
-    status["busy"] = json{{"slicing", plater->is_background_process_slicing()}, {"closing", app.is_closing()}};
+    status["busy"] = json{{"slicing", plater->is_background_process_slicing()},
+                          {"job", plater->is_any_job_running()},
+                          {"arranging", plater->m_arrange_running.load()},
+                          {"loading", plater->is_loading_project()},
+                          {"closing", app.is_closing()}};
     return status;
 }
 
@@ -82,12 +86,17 @@ void register_app_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
         "(name, file path or null when it was never saved, whether it has unsaved changes, number of "
         "objects and plates, the selected plate counted from 1), the selected printer, process and "
         "filament presets with a flag telling whether they were modified, and whether the application "
-        "is busy slicing. Read-only. Call it first to learn what is open before using other tools.",
+        "is busy: slicing, running a job such as arrange or orient, arranging, loading a project or "
+        "closing. Read-only. Call it first to learn what is open, and again to wait for a background "
+        "action to end.",
         no_arguments_schema(),
         [run_on_ui](const json &) { return run_on_ui([] { return app_status(); }); }});
 
     register_scene_tools(registry, run_on_ui);
     register_config_tools(registry, run_on_ui);
+    register_slice_tools(registry, run_on_ui);
+    register_edit_tools(registry, run_on_ui);
+    register_settings_tools(registry, run_on_ui);
 }
 
 } // namespace Mcp

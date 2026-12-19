@@ -27,9 +27,14 @@ its section of the specification matches the code.
   Tried against the running window on Windows x64: the switch starts the server and
   `app_status` answers. A folder named `configuration` next to the executable keeps the
   settings of the fork apart from an installed upstream Bambu Studio.
-- Stage 1: the read-only tools `project_info`, `plate_list`, `object_info`, `option_search`,
-  `option_describe`, `preset_list` and `config_get` are written. `view_render` is still to do.
-  Not yet tried against the running window.
+- Stages 1 to 4 and the first half of 5: thirty-five tools are written, listed in section 2.1
+  of the specification. They cover looking at the project, reading and changing settings,
+  choosing presets, opening, saving and importing, moving and copying objects, plates,
+  arrange and orient, filament colours and per-object filaments, slicing, slice results and
+  export. They pass a syntax check against the application headers; **not yet built on
+  Windows and not yet tried against the running window.**
+- Still to do in stages 1 to 5: `preset_save`, `filament_remap`, painting by rule, and a
+  Preferences entry for the allowed folders.
 
 ## Open questions
 

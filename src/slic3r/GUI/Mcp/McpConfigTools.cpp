@@ -26,6 +26,12 @@ namespace Slic3r {
 namespace GUI {
 namespace Mcp {
 
+// Options that can hold credentials for a print host. Never returned, never set.
+bool is_secret_option(const std::string &key)
+{
+    return key.rfind("printhost_", 0) == 0 || key.rfind("print_host", 0) == 0;
+}
+
 namespace {
 
 const size_t SearchLimitDefault = 20;
@@ -40,11 +46,7 @@ PresetBundle &require_bundle()
     return *bundle;
 }
 
-// Options that can hold credentials for a print host. Never returned.
-bool is_secret_key(const std::string &key)
-{
-    return key.rfind("printhost_", 0) == 0 || key.rfind("print_host", 0) == 0;
-}
+bool is_secret_key(const std::string &key) { return is_secret_option(key); }
 
 std::string lower_ascii(std::string text)
 {
@@ -121,6 +123,22 @@ json option_scopes(const std::string &key)
         scopes.push_back("filament");
     return scopes;
 }
+
+} // namespace
+
+bool option_stored_in(const std::string &key, const std::string &scope)
+{
+    const OptionOwners &owners = option_owners();
+    if (scope == "printer")
+        return owners.printer.count(key) > 0;
+    if (scope == "process")
+        return owners.process.count(key) > 0;
+    if (scope == "filament")
+        return owners.filament.count(key) > 0;
+    return false;
+}
+
+namespace {
 
 json option_summary(const ConfigOptionDef &def)
 {

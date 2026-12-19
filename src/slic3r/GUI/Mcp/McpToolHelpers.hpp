@@ -16,6 +16,14 @@ namespace Mcp {
 // Declared here, defined next to the tools they register.
 void register_scene_tools(ToolRegistry &registry, const UiRunner &run_on_ui);
 void register_config_tools(ToolRegistry &registry, const UiRunner &run_on_ui);
+void register_slice_tools(ToolRegistry &registry, const UiRunner &run_on_ui);
+void register_edit_tools(ToolRegistry &registry, const UiRunner &run_on_ui);
+void register_settings_tools(ToolRegistry &registry, const UiRunner &run_on_ui);
+
+// Defined in McpConfigTools.cpp.
+bool is_secret_option(const std::string &key);
+// True when presets of the kind "printer", "process" or "filament" store the option.
+bool option_stored_in(const std::string &key, const std::string &scope);
 
 inline json empty_schema()
 {
