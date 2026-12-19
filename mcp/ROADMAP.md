@@ -24,6 +24,11 @@ its section of the specification matches the code.
 - Stage 0, printer test: **not done yet.** The owner of the fork chose to start the server
   skeleton first. Nothing up to stage 5 depends on the outcome; stages 6 and 7 do.
 - Stage 0, skeleton: server, token, `app_status` and the Preferences switch are written.
+  Tried against the running window on Windows x64: the switch starts the server and
+  `app_status` answers. A folder named `configuration` next to the executable keeps the
+  settings of the fork apart from an installed upstream Bambu Studio.
+- Stage 1: the read-only tools `project_info`, `plate_list`, `object_info`, `option_search`,
+  `option_describe`, `preset_list` and `config_get` are written. `view_render` is still to do.
   Not yet tried against the running window.
 
 ## Open questions

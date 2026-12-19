@@ -149,7 +149,8 @@ void Service::start()
     ServerInfo info;
     info.name         = "bambustudio-mcp";
     info.version      = SLIC3R_VERSION;
-    info.instructions = "Tools to inspect and drive the running Bambu Studio window. Call app_status first.";
+    info.instructions = "Tools to inspect the running Bambu Studio window. Call app_status first, then project_info. "
+                        "Objects, parts, instances, plates and filament slots are counted from 1.";
     impl->protocol    = std::make_unique<Protocol>(impl->registry, std::move(info), log_line);
     impl->server      = std::make_unique<Server>(*impl->protocol, log_line);
 

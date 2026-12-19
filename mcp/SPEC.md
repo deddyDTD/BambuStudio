@@ -42,7 +42,15 @@ AI client  <--MCP (Streamable HTTP, 127.0.0.1)-->  McpServer  -->  UI thread  --
 
 ### 2.1 Current state of the implementation
 
-The server is implemented up to the first tool. It is switched on and off in Preferences
+The server and the read-only tools below are implemented: `app_status`, `project_info`,
+`plate_list`, `object_info`, `option_search`, `option_describe`, `preset_list` and
+`config_get`. `plate_info` was folded into `plate_list`, and `view_render` is not written yet.
+`config_get` covers the scopes printer, process, filament, project, plate, object and part;
+layer-range overrides are reported by `object_info`. Setting values are returned as strings in
+the format of the configuration files. Options that can hold print host credentials
+(`print_host*`, `printhost_*`) are never returned.
+
+It is switched on and off in Preferences
 ("Enable the MCP server for AI assistants"), which takes effect at once and offers to copy
 the connection settings for a client. The settings live in the `app` section of the
 application configuration file (`BambuStudio.conf` in the application data folder):

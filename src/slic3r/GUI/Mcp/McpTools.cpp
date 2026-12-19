@@ -1,4 +1,5 @@
 #include "McpTools.hpp"
+#include "McpToolHelpers.hpp"
 
 #include <string>
 
@@ -60,7 +61,8 @@ json app_status()
     json project;
     project["name"]            = into_u8(plater->get_project_name());
     project["file"]            = project_file.empty() ? json(nullptr) : json(project_file);
-    project["unsaved_changes"] = plater->is_project_dirty();
+    // Same rule as the window: an empty project has nothing worth saving.
+    project["unsaved_changes"] = !plater->model().objects.empty() && plater->is_project_dirty();
     project["object_count"]    = plater->model().objects.size();
     project["plate_count"]     = plates.get_plate_count();
     project["current_plate"]   = plates.get_curr_plate_index() + 1;
@@ -83,6 +85,9 @@ void register_app_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
         "is busy slicing. Read-only. Call it first to learn what is open before using other tools.",
         no_arguments_schema(),
         [run_on_ui](const json &) { return run_on_ui([] { return app_status(); }); }});
+
+    register_scene_tools(registry, run_on_ui);
+    register_config_tools(registry, run_on_ui);
 }
 
 } // namespace Mcp
