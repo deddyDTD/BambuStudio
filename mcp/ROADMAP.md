@@ -13,6 +13,18 @@ its section of the specification matches the code.
 | 5 | Filament remap and per-object colour; then painting by rule | 3.4 |
 | 6 | Printer state and loaded filaments, read only | read half of 3.6 |
 | 7 | Send to printer, with confirmation | rest of 3.6 |
+| 8 | Pick a model from the online library and bring it into a project, if open question 6 allows it | to be designed |
+
+## Progress
+
+- Stage 0, build: the fork builds on Windows x64 with two small build fixes (Boost.Locale with
+  CMake 4, Node.js extraction on Windows). The upstream `Build all` workflow starts nine
+  variants per run, which was enough for GitHub to pause Actions on the fork; the fork-only
+  workflow `mcp_build_windows.yml` builds Windows x64 alone.
+- Stage 0, printer test: **not done yet.** The owner of the fork chose to start the server
+  skeleton first. Nothing up to stage 5 depends on the outcome; stages 6 and 7 do.
+- Stage 0, skeleton: server, token, `app_status` and the Preferences switch are written.
+  Not yet tried against the running window.
 
 ## Open questions
 
@@ -28,5 +40,8 @@ its section of the specification matches the code.
    what it means physically on a printer that switches filaments, needs a study of the
    painting code and a test print.
 4. **Port and discovery.** Fixed default port or a port file in the configuration folder.
-5. **Build time.** The dependency build is long; the upstream workflows cache it. To be
-   measured on the first run in this fork.
+5. **Build time.** Measured on Windows x64: about one hour for the dependencies (cached
+   afterwards) and about one hour and a quarter for the application.
+6. **Online model library.** Choosing a model from the library inside the application is a
+   wanted feature. The library is an online service of Bambu Lab shown in an embedded web
+   view; what can be driven from a tool, and what its terms of use allow, has not been studied.

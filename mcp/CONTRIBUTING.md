@@ -19,6 +19,20 @@
 - No secrets, tokens, printer access codes, serial numbers or personal data in code, tests,
   logs, issues or screenshots.
 
+## Tests
+
+`McpProtocol` and `McpServer` do not depend on the application and are tested on their own.
+With Boost headers installed, from the repository root:
+
+```
+g++ -std=c++17 -pthread -Isrc mcp/tests/core_test_server.cpp \
+    src/slic3r/GUI/Mcp/McpProtocol.cpp src/slic3r/GUI/Mcp/McpServer.cpp -o core_test_server
+python3 mcp/tests/test_core.py ./core_test_server
+```
+
+Code that touches the application (`McpService`, `McpTools`) can only be checked in a full
+build and by calling the tool against the running window.
+
 ## Tool design
 
 - One tool, one job. Read tools never change state.

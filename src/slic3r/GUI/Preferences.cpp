@@ -4,6 +4,7 @@
 #include "MainFrame.hpp"
 #include "Plater.hpp"
 #include "MsgDialog.hpp"
+#include "Mcp/McpPreferences.hpp"
 #include "I18N.hpp"
 #include "UxProgramTermsDialog.hpp"
 #include "Widgets/StateColor.hpp"
@@ -1045,6 +1046,9 @@ wxBoxSizer *PreferencesDialog::create_item_checkbox(wxString title, wxWindow *pa
             wxGetApp().switch_staff_pick(pbool);
         }
 
+        if (param == Mcp::PreferencesKeyEnabled)
+            Mcp::on_preferences_toggled(this);
+
         if (param == "show_bed_heat_soak_area") {
             if (wxGetApp().plater())
                 wxGetApp().plater()->on_show_bed_heat_soak_area_changed();
@@ -1506,6 +1510,9 @@ wxWindow *PreferencesDialog::create_general_tab()
     auto item_beta_version_update = create_item_checkbox(_L("Support beta version update."), scrolled, _L("With this option enabled, you can receive beta version updates."), 50,
                                                          "enable_beta_version_update");
 
+    auto item_mcp_server = create_item_checkbox(_L("Enable the MCP server for AI assistants"), scrolled,
+                                                _L("Lets a program on this computer that knows the access token inspect and drive Bambu Studio."), 50, Mcp::PreferencesKeyEnabled);
+
     // User Experience Improvement Program + "what data" hyperlink.
     auto  item_priv_policy = create_item_checkbox(_L("Join the User Experience Improvement Program."), scrolled, "", 50, "privacyuse");
     auto *hyperlink        = new Label(scrolled, wxString::FromUTF8(_CTX_utf8(L_CONTEXT("Learn more", "Preferences"), "Preferences")));
@@ -1537,6 +1544,7 @@ wxWindow *PreferencesDialog::create_general_tab()
     sizer->Add(wrap_option_row(scrolled, item_fila_manager), flags);
     sizer->Add(wrap_option_row(scrolled, item_multi_machine), flags);
     sizer->Add(wrap_option_row(scrolled, item_beta_version_update), flags);
+    sizer->Add(wrap_option_row(scrolled, item_mcp_server), flags);
     auto *priv_row = wrap_option_row(scrolled, item_priv_policy);
     if (wxGetApp().is_uep_force_disabled())
         priv_row->SetToolTip(minor_restricted_tip());

@@ -5,8 +5,9 @@ built-in [Model Context Protocol](https://modelcontextprotocol.io) server, so th
 assistant can drive the slicer the way a person does: open projects, place and edit models,
 read and change every setting, slice, export, and hand a job to a printer.
 
-**Status: specification stage. No MCP code has been written yet.** This folder holds the design
-documents; the application code on this branch is identical to upstream.
+**Status: stage 0 in progress.** The server skeleton exists (`src/slic3r/GUI/Mcp/`) with one
+tool, `app_status`. It is off by default and is turned on in Preferences: see
+[SPEC.md](SPEC.md), section 2.1. Nothing else is implemented.
 
 ## What this is not
 

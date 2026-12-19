@@ -124,6 +124,7 @@
 #include "KBShortcutsDialog.hpp"
 #include "DownloadProgressDialog.hpp"
 #include "HttpServer.hpp"
+#include "Mcp/McpService.hpp"
 
 #include "BitmapCache.hpp"
 #include "Notebook.hpp"
@@ -1330,6 +1331,9 @@ void GUI_App::post_init()
     assert(initialized());
     if (! this->initialized())
         throw Slic3r::RuntimeError("Calling post_init() while not yet initialized");
+
+    if (is_editor())
+        Mcp::service().apply_settings();
 
     if (app_config->get("sync_user_preset") == "true") {
         if (m_agent) { start_sync_user_preset(); }
@@ -3063,6 +3067,8 @@ bool GUI_App::OnInit()
 
 int GUI_App::OnExit()
 {
+    Mcp::service().stop();
+
 #ifdef __APPLE__
     UnRegisterMacPowerCallBack();
 #endif
