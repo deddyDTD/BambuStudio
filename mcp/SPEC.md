@@ -32,10 +32,35 @@ AI client  <--MCP (Streamable HTTP, 127.0.0.1)-->  McpServer  -->  UI thread  --
 - **Authentication.** A random token is generated when the server is first enabled, stored in
   the application's own configuration and shown in Preferences for the user to copy into the
   client. Requests without it are refused. The `Origin` header is checked.
+- **Protocol subset.** `initialize`, `ping`, `tools/list` and `tools/call`, answered as plain
+  JSON (no event stream, no sessions, no batches). Protocol revisions `2025-03-26`,
+  `2025-06-18` and `2025-11-25` are accepted.
 - **Headless use.** The existing command line already slices and exports without a window
   (`--slice`, `--arrange`, `--orient`, `--load_settings`, `--load_filaments`, `--export_3mf`,
   `--export_slicedata`, `--info` and others). A later stage may expose the same tools from a
   windowless process; the first target is the running window.
+
+### 2.1 Current state of the implementation
+
+The server is implemented up to the first tool. Until the Preferences entry exists it is
+switched on by hand, with the application closed, in the `app` section of the application
+configuration file (`BambuStudio.conf` in the application data folder):
+
+| Key | Value |
+|---|---|
+| `mcp_server_enabled` | `true` to start the server with the main window. Default: absent, server off |
+| `mcp_server_port` | port as a string, 1024 to 65535. Default `17381` |
+| `mcp_server_token` | written by the application on the first start with the server enabled |
+
+The endpoint is `http://127.0.0.1:<port>/mcp`. Every request needs the header
+`Authorization: Bearer <token>`. The token is a secret: anyone who can read it can drive the
+application, so remove it before sharing the configuration file.
+
+Requests are refused when the `Host` header is not the loopback host, when an `Origin` header
+names another site, when the token is missing or wrong, and when the body is larger than
+4 MiB. The token is never read from the URL.
+
+Tools run one at a time: a call waits for the previous one to finish.
 
 ## 3. Tool catalogue
 
@@ -129,6 +154,7 @@ calls the tools above in a loop and applies the user's rules. The server stays s
 
 ## 5. Out of scope
 
-- Cloud accounts, the model library, the store.
+- Cloud accounts and the store.
+- The online model library, for now: see the roadmap, open question 6.
 - Any change to how the network plugin is loaded or verified.
 - A hosted or remote MCP endpoint.

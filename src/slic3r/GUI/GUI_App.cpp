@@ -1331,6 +1331,9 @@ void GUI_App::post_init()
     if (! this->initialized())
         throw Slic3r::RuntimeError("Calling post_init() while not yet initialized");
 
+    if (is_editor())
+        m_mcp_service.start_if_enabled();
+
     if (app_config->get("sync_user_preset") == "true") {
         if (m_agent) { start_sync_user_preset(); }
         BOOST_LOG_TRIVIAL(info) << "sync_user_preset: true";
@@ -3063,6 +3066,8 @@ bool GUI_App::OnInit()
 
 int GUI_App::OnExit()
 {
+    m_mcp_service.stop();
+
 #ifdef __APPLE__
     UnRegisterMacPowerCallBack();
 #endif
