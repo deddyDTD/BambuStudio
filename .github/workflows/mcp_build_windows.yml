@@ -1,0 +1,24 @@
+name: MCP fork - Build Windows x64
+
+# Fork-only workflow. The upstream "Build all" workflow builds nine platform
+# variants on every run; this one builds only Windows x64 by reusing the same
+# upstream reusable workflows, so the dependency cache is shared with it.
+# Manual start only.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build_windows:
+    name: Build Windows x64
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: windows-latest
+      build-deps-only: false
