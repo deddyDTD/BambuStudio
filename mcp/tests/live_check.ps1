@@ -9,19 +9,27 @@ param([switch]$Show)
 
 $ErrorActionPreference = 'Stop'
 
-$process = Get-Process bambu-studio -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $process) { Write-Host 'Bambu Studio is not running.'; exit 1 }
+# Several copies may be running (for example the official application next to
+# this one): use the first one whose configuration file holds an MCP token.
+$processes = @(Get-Process bambu-studio -ErrorAction SilentlyContinue)
+if ($processes.Count -eq 0) { Write-Host 'Bambu Studio is not running.'; exit 1 }
 
-$folder = Split-Path $process.Path
-$configFile = Join-Path $folder 'configuration\BambuStudio.conf'
-if (-not (Test-Path $configFile)) { $configFile = Join-Path $env:APPDATA 'BambuStudio\BambuStudio.conf' }
-if (-not (Test-Path $configFile)) { Write-Host 'Configuration file not found.'; exit 1 }
-
-$text = Get-Content $configFile -Raw
-$token = [regex]::Match($text, '"mcp_server_token"\s*:\s*"([0-9a-f]+)"').Groups[1].Value
-$port = [regex]::Match($text, '"mcp_server_port"\s*:\s*"?(\d+)').Groups[1].Value
+$token = ''
+$port = ''
+foreach ($process in $processes) {
+    if (-not $process.Path) { continue }
+    $configFile = Join-Path (Split-Path $process.Path) 'configuration\BambuStudio.conf'
+    if (-not (Test-Path $configFile)) { $configFile = Join-Path $env:APPDATA 'BambuStudio\BambuStudio.conf' }
+    if (-not (Test-Path $configFile)) { continue }
+    $text = Get-Content $configFile -Raw
+    $token = [regex]::Match($text, '"mcp_server_token"\s*:\s*"([0-9a-f]+)"').Groups[1].Value
+    if ($token) {
+        $port = [regex]::Match($text, '"mcp_server_port"\s*:\s*"?(\d+)').Groups[1].Value
+        break
+    }
+}
 if (-not $port) { $port = '17381' }
-if (-not $token) { Write-Host 'No MCP token in the configuration file: switch the server on in Preferences.'; exit 1 }
+if (-not $token) { Write-Host 'No running Bambu Studio has an MCP token in its configuration file: switch the server on in Preferences.'; exit 1 }
 
 $uri = "http://127.0.0.1:$port/mcp"
 $headers = @{ Authorization = "Bearer $token" }
