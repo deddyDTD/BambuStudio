@@ -97,6 +97,7 @@ void register_app_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
     register_slice_tools(registry, run_on_ui);
     register_edit_tools(registry, run_on_ui);
     register_settings_tools(registry, run_on_ui);
+    register_paint_tools(registry, run_on_ui);
 }
 
 } // namespace Mcp

@@ -1,4 +1,5 @@
 #include "McpAppHelpers.hpp"
+#include "McpView.hpp"
 #include "McpFiles.hpp"
 
 #include <algorithm>
@@ -262,24 +263,8 @@ json view_render(const json &arguments)
     size_t index = 0;
     plate_argument(plates, arguments, index);
 
-    std::string view = "iso";
-    if (has_argument(arguments, "view"))
-        view = string_argument(arguments, "view");
-    Camera::ViewAngleType angle = Camera::ViewAngleType::Iso_3;
-    if (view == "iso")
-        angle = Camera::ViewAngleType::Iso_3;
-    else if (view == "top")
-        angle = Camera::ViewAngleType::Top_Plate;
-    else if (view == "front")
-        angle = Camera::ViewAngleType::Front;
-    else if (view == "rear")
-        angle = Camera::ViewAngleType::Rear;
-    else if (view == "left")
-        angle = Camera::ViewAngleType::Left;
-    else if (view == "right")
-        angle = Camera::ViewAngleType::Right;
-    else
-        throw ToolError("Argument \"view\" must be \"iso\", \"top\", \"front\", \"rear\", \"left\" or \"right\".");
+    std::string                 view;
+    const Camera::ViewAngleType angle = view_argument(arguments, view);
 
     unsigned int size = ImageSizeDefault;
     if (has_argument(arguments, "size")) {
@@ -438,11 +423,13 @@ void register_slice_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
 
     registry.add(Tool{
         "view_render",
-        "Renders a picture of one plate with its objects and returns it as a PNG image, so the layout "
-        "and the colours can be checked by looking. Views: iso (default), top, front, rear, left, "
-        "right. Size is the width and height in pixels, 64 to 1024, default 512.",
+        std::string("Renders a picture of one plate with its objects and returns it as a PNG image, so the layout and the "
+                    "colours, painted ones included, can be checked by looking. The picture is framed on the objects of the "
+                    "plate, seen without perspective. Views: ") + ViewNames + ". The iso views look down from the four corners. "
+                    "Size is the width and height in pixels, 64 to 1024, default 512. paint_view_polygon and paint_view_fill "
+                    "take positions on this picture.",
         make_schema(json{{"plate", plate_property},
-                         {"view", json{{"type", "string"}, {"enum", json::array({"iso", "top", "front", "rear", "left", "right"})}}},
+                         {"view", json{{"type", "string"}, {"enum", json::array({"iso", "iso_2", "iso_3", "iso_4", "top", "bottom", "front", "rear", "left", "right"})}}},
                          {"size", json{{"type", "integer"}, {"minimum", ImageSizeLowest}, {"maximum", ImageSizeHighest}}}},
                     json::array({"plate"})),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return view_render(arguments); }); }});

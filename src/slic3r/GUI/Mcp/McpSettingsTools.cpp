@@ -429,6 +429,34 @@ json filament_add(const json &arguments)
     return json{{"filament", after}, {"preset", bundle.filament_presets[after - 1]}, {"filament_count", after}};
 }
 
+json filament_remove(const json &arguments)
+{
+    PresetBundle &bundle = require_bundle();
+    Plater &      plater = require_plater();
+    require_idle(plater);
+
+    const size_t before = bundle.filament_presets.size();
+    if (before <= 1)
+        throw ToolError("The only filament slot cannot be removed.");
+    const size_t slot = index_argument(arguments, "filament", before, "filament slot");
+    int          replacement = -1;
+    if (has_argument(arguments, "replace_with")) {
+        const size_t other = index_argument(arguments, "replace_with", before, "filament slot");
+        if (other == slot)
+            throw ToolError("Argument \"replace_with\" must be another slot than the one removed.");
+        replacement = static_cast<int>(other);
+    }
+
+    // No question in the window: the caller chose what replaces the slot.
+    plater.sidebar().delete_filament(slot, replacement, false);
+    const size_t after = bundle.filament_presets.size();
+    if (after >= before)
+        throw ToolError("The filament slot was not removed.");
+    return json{{"removed", slot + 1},
+                {"filament_count", after},
+                {"note", "Slots after the removed one moved down by one: read project_info again before using slot numbers."}};
+}
+
 json object_set_filament(const json &arguments)
 {
     PresetBundle &bundle = require_bundle();
@@ -522,6 +550,16 @@ void register_settings_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
         "Returns the number of the new slot.",
         make_schema(json{{"colour", colour_property}, {"preset", json{{"type", "string"}, {"description", "Exact filament preset name."}}}}),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return filament_add(arguments); }); }});
+
+    registry.add(Tool{
+        "filament_remove",
+        "Removes a filament slot from the project. Objects, parts and painted areas that used it are moved to the slot "
+        "given as replace_with; without it the application chooses. The slots after the removed one get a number one "
+        "lower. The only slot cannot be removed.",
+        make_schema(json{{"filament", filament_property},
+                         {"replace_with", json{{"type", "integer"}, {"minimum", 1}, {"description", "Slot that takes over what used the removed one, numbered as before the removal."}}}},
+                    json::array({"filament"})),
+        [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return filament_remove(arguments); }); }});
 
     registry.add(Tool{
         "object_set_filament",

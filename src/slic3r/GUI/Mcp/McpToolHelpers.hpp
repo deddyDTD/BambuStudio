@@ -19,6 +19,7 @@ void register_config_tools(ToolRegistry &registry, const UiRunner &run_on_ui);
 void register_slice_tools(ToolRegistry &registry, const UiRunner &run_on_ui);
 void register_edit_tools(ToolRegistry &registry, const UiRunner &run_on_ui);
 void register_settings_tools(ToolRegistry &registry, const UiRunner &run_on_ui);
+void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui);
 
 // Defined in McpConfigTools.cpp.
 bool is_secret_option(const std::string &key);

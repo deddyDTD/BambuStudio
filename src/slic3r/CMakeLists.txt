@@ -497,6 +497,9 @@ set(SLIC3R_GUI_SOURCES
     GUI/Mcp/McpSliceTools.cpp
     GUI/Mcp/McpEditTools.cpp
     GUI/Mcp/McpSettingsTools.cpp
+    GUI/Mcp/McpView.hpp
+    GUI/Mcp/McpView.cpp
+    GUI/Mcp/McpPaintTools.cpp
     GUI/TicketLoginGuard.hpp
     Config/Snapshot.cpp
     Config/Snapshot.hpp

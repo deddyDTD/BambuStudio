@@ -31,10 +31,17 @@ its section of the specification matches the code.
   of the specification. They cover looking at the project, reading and changing settings,
   choosing presets, opening, saving and importing, moving and copying objects, plates,
   arrange and orient, filament colours and per-object filaments, slicing, slice results and
-  export. They pass a syntax check against the application headers; **not yet built on
-  Windows and not yet tried against the running window.**
-- Still to do in stages 1 to 5: `preset_save`, `filament_remap`, painting by rule, and a
-  Preferences entry for the allowed folders.
+  export. Built on Windows x64 and tried against the running window with
+  `mcp/tests/live_check.ps1` and `mcp/tests/live_edit_check.ps1`: every call answered, and the
+  sliced file showed the copy, the colours and the changed settings. `project_new`,
+  `project_open` and `preset_select` were not called in that trial.
+- Colour painting and `filament_remove`: six more tools are written, for painting by shape
+  and by a polygon or a point on a picture. They pass a syntax check against the application
+  headers; **not yet built and not yet tried against the running window.**
+- Known gap: importing a 3MF that does not come from Bambu Studio opens the colour
+  simplification dialog of the window, and the tool waits for it.
+- Still to do in stages 1 to 5: `preset_save`, `filament_remap`, and a Preferences entry for
+  the allowed folders.
 
 ## Open questions
 

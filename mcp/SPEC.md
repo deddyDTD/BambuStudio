@@ -42,13 +42,14 @@ AI client  <--MCP (Streamable HTTP, 127.0.0.1)-->  McpServer  -->  UI thread  --
 
 ### 2.1 Current state of the implementation
 
-Thirty-five tools are implemented. None of them talks to a printer.
+Forty-one tools are implemented. None of them talks to a printer.
 
 | Group | Tools |
 |---|---|
 | Look | `app_status`, `project_info`, `plate_list`, `object_info`, `view_render`, `file_list` |
 | Settings, read | `option_search`, `option_describe`, `preset_list`, `config_get` |
-| Settings, change | `config_set`, `preset_select`, `filament_set_colour`, `filament_add`, `object_set_filament` |
+| Settings, change | `config_set`, `preset_select`, `filament_set_colour`, `filament_add`, `filament_remove`, `object_set_filament` |
+| Colour painting | `paint_info`, `paint_shape`, `paint_view_polygon`, `paint_view_fill`, `paint_clear` |
 | Project | `project_new`, `project_open`, `project_save`, `model_import` |
 | Objects | `object_transform`, `object_copy`, `object_delete` |
 | Plates | `plate_add`, `plate_remove`, `plate_select`, `plate_set`, `plate_arrange`, `plate_orient` |
@@ -65,8 +66,11 @@ Differences from the catalogue in section 3, which stays the plan:
   layer-range overrides are reported by `object_info`. `config_set` covers printer, process,
   filament (only the preset open in the filament settings), object and part. Values are strings
   in the format of the configuration files.
-- Not written yet: `preset_save`, `filament_remap`, `paint_fill`, `paint_gradient`,
-  `plate`-level `config_set`, and everything in 3.6.
+- Painting is done with `paint_shape` (the whole surface, a height range, a box or a sphere,
+  optionally only faces turned one way) and with `paint_view_polygon` and `paint_view_fill`,
+  which take positions on a picture from `view_render`. They replace the planned `paint_fill`.
+- Not written yet: `preset_save`, `filament_remap`, `paint_gradient`, `plate`-level
+  `config_set`, and everything in 3.6.
 
 Rules the tools follow:
 
@@ -86,7 +90,13 @@ Rules the tools follow:
 - **Background work.** `slice_start`, `plate_arrange` and `plate_orient` return at once; the
   caller waits with `slice_status` or `app_status`. Tools that change the project are refused
   while such work is running.
-- **Pictures.** `view_render` returns a PNG as an MCP image content block.
+- **Pictures.** `view_render` returns a PNG as an MCP image content block. The picture is the
+  plate thumbnail of the application, framed on the objects of the plate and drawn without
+  perspective. `McpView.cpp` rebuilds the same camera, so a position on the picture, given as
+  fractions from its top left corner, maps back onto the surface the picture shows there.
+- **Painting.** The painting tools change the data the Color Painting tool of the window
+  edits. Triangles crossed by the edge of the painted area are subdivided down to
+  `detail_mm`. They are refused while a tool of the 3D view is open in the window.
 
 It is switched on and off in Preferences
 ("Enable the MCP server for AI assistants"), which takes effect at once and offers to copy
