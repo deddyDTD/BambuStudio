@@ -25,6 +25,8 @@ int main(int argc, char **argv)
                       [](const json &) { return json{{"application", json{{"name", "stub"}}}}; }});
     registry.add(Tool{"always_fails", "Stub that reports a tool error.", json(),
                       [](const json &) -> json { throw ToolError("No project is open."); }});
+    registry.add(Tool{"picture", "Stub that returns an image.", json(),
+                      [](const json &) { return json{{"width", 1}, {"_image", json{{"data", "aGVsbG8="}, {"mimeType", "image/png"}}}}; }});
     registry.add(Tool{"echo", "Stub that returns its arguments.", json{{"type", "object"}},
                       [](const json &arguments) { return json{{"arguments", arguments}}; }});
 

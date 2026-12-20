@@ -193,7 +193,20 @@ json Protocol::call_tool(const json &params, int &error_code, std::string &error
 
     try {
         json result = tool->handler(arguments);
-        json reply  = tool_text_result(dump_json(result, 2), false);
+        // A tool returns a picture under the reserved key "_image" ({"data": base64, "mimeType": ...}).
+        // It is sent as an image content block and kept out of the text and of the structured result.
+        json image;
+        if (result.is_object()) {
+            if (auto it = result.find("_image"); it != result.end()) {
+                image = std::move(*it);
+                result.erase(it);
+            }
+        }
+        json reply = tool_text_result(dump_json(result, 2), false);
+        if (image.is_object() && image.contains("data") && image.at("data").is_string()) {
+            const std::string mime = image.contains("mimeType") && image.at("mimeType").is_string() ? image.at("mimeType").get<std::string>() : std::string("image/png");
+            reply["content"].push_back(json{{"type", "image"}, {"data", image.at("data")}, {"mimeType", mime}});
+        }
         if (result.is_object())
             reply["structuredContent"] = std::move(result);
         log("tool=" + name + " outcome=ok");

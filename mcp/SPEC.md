@@ -42,7 +42,53 @@ AI client  <--MCP (Streamable HTTP, 127.0.0.1)-->  McpServer  -->  UI thread  --
 
 ### 2.1 Current state of the implementation
 
-The server is implemented up to the first tool. It is switched on and off in Preferences
+Thirty-five tools are implemented. None of them talks to a printer.
+
+| Group | Tools |
+|---|---|
+| Look | `app_status`, `project_info`, `plate_list`, `object_info`, `view_render`, `file_list` |
+| Settings, read | `option_search`, `option_describe`, `preset_list`, `config_get` |
+| Settings, change | `config_set`, `preset_select`, `filament_set_colour`, `filament_add`, `object_set_filament` |
+| Project | `project_new`, `project_open`, `project_save`, `model_import` |
+| Objects | `object_transform`, `object_copy`, `object_delete` |
+| Plates | `plate_add`, `plate_remove`, `plate_select`, `plate_set`, `plate_arrange`, `plate_orient` |
+| History | `undo`, `redo` |
+| Slicing | `slice_start`, `slice_status`, `slice_result`, `export_gcode`, `export_sliced_3mf` |
+
+Differences from the catalogue in section 3, which stays the plan:
+
+- `plate_info` is part of `plate_list`. `export_3mf` is split into `project_save` (project) and
+  `export_sliced_3mf` (sliced file). `object_copies` became `object_copy`: like the Clone
+  command of the window, a copy is a new object. `object_move_to_plate` is done with
+  `object_transform` and its `plate` argument. `filament_list` is part of `project_info`.
+- `config_get` covers the scopes printer, process, filament, project, plate, object and part;
+  layer-range overrides are reported by `object_info`. `config_set` covers printer, process,
+  filament (only the preset open in the filament settings), object and part. Values are strings
+  in the format of the configuration files.
+- Not written yet: `preset_save`, `filament_remap`, `paint_fill`, `paint_gradient`,
+  `plate`-level `config_set`, and everything in 3.6.
+
+Rules the tools follow:
+
+- **Files.** A tool reads or writes a file only inside the folder `BambuStudio MCP` in the
+  user's documents (created on first use) or a folder listed under `mcp_allowed_folders` in
+  the `app` section of the configuration file, separated by `;`. Paths are resolved before the
+  check, so links cannot lead outside. Existing files are replaced only with `overwrite`.
+- **Secrets and code.** Options that can hold print host credentials (`print_host*`,
+  `printhost_*`) are never returned and never set. Options holding G-code or post-processing
+  scripts can be read and cannot be set.
+- **Unsaved work.** `project_new` and `project_open` refuse to drop unsaved changes, and
+  `preset_select` refuses to drop unsaved setting changes, unless the caller says so.
+- **Questions in the window.** Tools call the functions the window calls. Where upstream asks
+  the user a question (units of a very small model, a project made for another printer, a
+  setting that conflicts with another), the question appears in the window and the tool call
+  waits for the answer.
+- **Background work.** `slice_start`, `plate_arrange` and `plate_orient` return at once; the
+  caller waits with `slice_status` or `app_status`. Tools that change the project are refused
+  while such work is running.
+- **Pictures.** `view_render` returns a PNG as an MCP image content block.
+
+It is switched on and off in Preferences
 ("Enable the MCP server for AI assistants"), which takes effect at once and offers to copy
 the connection settings for a client. The settings live in the `app` section of the
 application configuration file (`BambuStudio.conf` in the application data folder):

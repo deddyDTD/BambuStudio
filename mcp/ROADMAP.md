@@ -24,7 +24,17 @@ its section of the specification matches the code.
 - Stage 0, printer test: **not done yet.** The owner of the fork chose to start the server
   skeleton first. Nothing up to stage 5 depends on the outcome; stages 6 and 7 do.
 - Stage 0, skeleton: server, token, `app_status` and the Preferences switch are written.
-  Not yet tried against the running window.
+  Tried against the running window on Windows x64: the switch starts the server and
+  `app_status` answers. A folder named `configuration` next to the executable keeps the
+  settings of the fork apart from an installed upstream Bambu Studio.
+- Stages 1 to 4 and the first half of 5: thirty-five tools are written, listed in section 2.1
+  of the specification. They cover looking at the project, reading and changing settings,
+  choosing presets, opening, saving and importing, moving and copying objects, plates,
+  arrange and orient, filament colours and per-object filaments, slicing, slice results and
+  export. They pass a syntax check against the application headers; **not yet built on
+  Windows and not yet tried against the running window.**
+- Still to do in stages 1 to 5: `preset_save`, `filament_remap`, painting by rule, and a
+  Preferences entry for the allowed folders.
 
 ## Open questions
 

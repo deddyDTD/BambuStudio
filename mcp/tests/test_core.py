@@ -179,7 +179,7 @@ class CoreTest(unittest.TestCase):
 
     def test_tools_list(self):
         tools = self.rpc("tools/list")["result"]["tools"]
-        self.assertEqual([tool["name"] for tool in tools], ["app_status", "always_fails", "echo"])
+        self.assertEqual([tool["name"] for tool in tools], ["app_status", "always_fails", "picture", "echo"])
         for tool in tools:
             self.assertTrue(tool["description"])
             self.assertEqual(tool["inputSchema"]["type"], "object")
@@ -197,6 +197,13 @@ class CoreTest(unittest.TestCase):
     def test_tools_call_passes_arguments(self):
         result = self.rpc("tools/call", {"name": "echo", "arguments": {"plate": 2, "text": "caf\u00e9"}})["result"]
         self.assertEqual(result["structuredContent"], {"arguments": {"plate": 2, "text": "caf\u00e9"}})
+
+    def test_tool_image_becomes_a_content_block(self):
+        result = self.rpc("tools/call", {"name": "picture"})["result"]
+        self.assertFalse(result["isError"])
+        self.assertEqual(result["structuredContent"], {"width": 1})
+        self.assertEqual(json.loads(result["content"][0]["text"]), {"width": 1})
+        self.assertEqual(result["content"][1], {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"})
 
     def test_tool_error_is_a_result(self):
         result = self.rpc("tools/call", {"name": "always_fails"})["result"]
