@@ -275,7 +275,7 @@ json view_render(const json &arguments)
 
     json result;
     result["plate"]        = index + 1;
-    result["frame"]        = frame_json(frame);
+    result["frame"]        = frame_json(frame, index);
     result["width"]        = size;
     result["height"]       = size;
     result["mm_per_pixel"] = round3(frame.extent / size);
@@ -284,7 +284,9 @@ json view_render(const json &arguments)
         result["note"] = "No object stands on this plate, so the picture shows the empty plate. See project_info for where the objects are; "
                          "object_transform with plate moves one onto a plate.";
     // Moved by the protocol layer into an image content block.
-    result["_image"] = json{{"data", render_picture(plater, index, frame, size)}, {"mimeType", "image/png"}};
+    PictureOptions options;
+    picture_options_argument(arguments, options);
+    result["_image"] = json{{"data", render_picture(plater, index, frame, size, options)}, {"mimeType", "image/png"}};
     return result;
 }
 
@@ -396,7 +398,13 @@ void register_slice_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return export_sliced_3mf(arguments); }); }});
 
     {
-        json properties = json{{"size", json{{"type", "integer"}, {"minimum", ImageSizeLowest}, {"maximum", ImageSizeHighest}}}};
+        json properties = json{{"size", json{{"type", "integer"}, {"minimum", ImageSizeLowest}, {"maximum", ImageSizeHighest}}},
+                               {"shading", json{{"type", "string"}, {"enum", json::array({"colours", "shape"})},
+                                                {"description", "shape draws every object in one grey, to read the relief alone. Default colours."}}},
+                               {"edges", json{{"type", "boolean"},
+                                              {"description", "Draw over the picture the edges of the model sharper than angle_deg, and its open borders: "
+                                                              "where paint_view_fill stops with the same angle_deg. Default false."}}},
+                               {"angle_deg", json{{"type", "number"}, {"description", "Angle for edges, default 25."}}}};
         add_view_properties(properties);
         registry.add(Tool{
             "view_render",
@@ -405,7 +413,7 @@ void register_slice_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
                 " Size is the width and height in pixels, 64 to 2048, default 768. The answer holds a frame object: pass it to "
                 "view_pick and to the paint_view tools to work on exactly this picture. Use focus and zoom to look closely "
                 "before painting details. Read-only.",
-            make_schema(std::move(properties), json::array({"plate"})),
+            make_schema(std::move(properties)),
             [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return view_render(arguments); }); }});
     }
 }

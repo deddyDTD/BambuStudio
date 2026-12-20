@@ -42,14 +42,14 @@ AI client  <--MCP (Streamable HTTP, 127.0.0.1)-->  McpServer  -->  UI thread  --
 
 ### 2.1 Current state of the implementation
 
-Forty-four tools are implemented. None of them talks to a printer.
+Forty-five tools are implemented. None of them talks to a printer.
 
 | Group | Tools |
 |---|---|
 | Look | `app_status`, `project_info`, `plate_list`, `object_info`, `view_render`, `view_pick`, `file_list` |
 | Settings, read | `option_search`, `option_describe`, `preset_list`, `config_get` |
 | Settings, change | `config_set`, `preset_select`, `filament_set_colour`, `filament_add`, `filament_remove`, `object_set_filament` |
-| Colour painting | `paint_info`, `paint_shape`, `paint_view_polygon`, `paint_view_stroke`, `paint_view_fill`, `paint_replace`, `paint_clear` |
+| Colour painting | `paint_info`, `paint_shape`, `paint_view_polygon`, `paint_view_stroke`, `paint_view_fill`, `paint_replace`, `paint_despeckle`, `paint_clear` |
 | Project | `project_new`, `project_open`, `project_save`, `model_import` |
 | Objects | `object_transform`, `object_copy`, `object_delete` |
 | Plates | `plate_add`, `plate_remove`, `plate_select`, `plate_set`, `plate_arrange`, `plate_orient` |
@@ -93,15 +93,23 @@ Rules the tools follow:
   while such work is running.
 - **Pictures.** `view_render` returns a PNG as an MCP image content block. The server draws
   the picture itself (`McpView.cpp`), without the graphics card and without perspective, from
-  any direction, framed on the plate or on one object, with a zoom rectangle. The answer holds
-  a `frame` object (direction, centre, extent in mm). The tools that take positions on a
-  picture accept that object, so they work on exactly the picture that was looked at.
-  Positions are fractions of the picture from its top left corner.
+  any direction, framed on the plate or on one object, with a zoom rectangle. `shading`
+  `shape` draws the relief alone in grey; `edges` draws the edges sharper than `angle_deg`.
+  The answer holds a `frame` object (plate, direction, centre, extent in mm). The tools that
+  take positions on a picture accept that object alone, so they work on exactly the picture
+  that was looked at. Positions are fractions of the picture from its top left corner.
 - **Painting.** The painting tools change the data the Color Painting tool of the window
   edits. Triangles crossed by the edge of the painted area are subdivided down to
-  `detail_mm`; `paint_view_fill` paints whole triangles. Painting on a picture reaches the
-  surface the picture shows, or `depth_mm` behind it, or everything with `through`. The tools
-  are refused while a tool of the 3D view is open in the window.
+  `detail_mm`; `paint_view_fill` and `paint_despeckle` work on whole triangles. Painting on a
+  picture reaches the surface the picture shows, or `depth_mm` behind it, or everything with
+  `through`. With `depth_mm` the painting stays on surface joined, inside the painted area,
+  to the surface shown, unless `connected` is false. `only_over` limits a painting to
+  surface that has one of the listed slots now (0: not painted); inside triangles that hold
+  several colours it works piece by piece. `dry_run` changes nothing and answers with the
+  area and a picture of what would be painted. `paint_view_fill` takes several starting
+  points and an outline, `within`, it never leaves. `paint_info` with `islands` counts the
+  separate patches of every slot and lists the smallest. The tools are refused while a tool
+  of the 3D view is open in the window.
 
 It is switched on and off in Preferences
 ("Enable the MCP server for AI assistants"), which takes effect at once and offers to copy

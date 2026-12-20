@@ -12,8 +12,12 @@
 #include "McpToolHelpers.hpp"
 
 #include "libslic3r/Point.hpp"
+#include "libslic3r/TriangleMesh.hpp"
 
 namespace Slic3r {
+
+class ModelVolume;
+
 namespace GUI {
 
 class Plater;
@@ -52,7 +56,7 @@ extern const char *const ViewHelp;
 // Reads the plate and the frame from the arguments: either "frame" as returned by
 // view_render, or "view" / "azimuth_deg" / "elevation_deg" / "focus" / "zoom".
 ViewFrame frame_argument(Plater &plater, const json &arguments, size_t &plate_idx);
-json      frame_json(const ViewFrame &frame);
+json      frame_json(const ViewFrame &frame, size_t plate_idx);
 
 // Nearest surface per cell of a picture, with the model part and the triangle it belongs to.
 struct GridOwner
@@ -83,8 +87,27 @@ void fill_depth_grid(DepthGrid &grid, Plater &plater, size_t plate_idx, const Vi
 // Number of object instances standing on the plate.
 size_t instances_on_plate(Plater &plater, size_t plate_idx);
 
+// Painting that is not stored yet, drawn in place of the stored painting of one model part.
+struct PictureOverlay
+{
+    const ModelVolume *               volume{nullptr};
+    std::vector<indexed_triangle_set> per_state;     // triangles per filament slot, index 0: not painted
+    int                               highlight{-1}; // slot drawn in the highlight colour, a vivid green
+};
+
+struct PictureOptions
+{
+    bool                        colours{true};    // false: every object in one grey, to read the shape alone
+    bool                        edges{false};     // draw the edges of the model sharper than edge_angle_deg
+    double                      edge_angle_deg{25.};
+    std::vector<PictureOverlay> overlays;
+};
+
 // The picture of the frame as a PNG, base64 encoded, with painted colours.
-std::string render_picture(Plater &plater, size_t plate_idx, const ViewFrame &frame, unsigned int size);
+std::string render_picture(Plater &plater, size_t plate_idx, const ViewFrame &frame, unsigned int size, const PictureOptions &options = PictureOptions());
+
+// Reads "shading", "edges" and "angle_deg" of a picture into the options.
+void picture_options_argument(const json &arguments, PictureOptions &options);
 
 // Colour of a filament slot (counted from 1) as red, green, blue from 0 to 1.
 Vec3d slot_colour(int slot);

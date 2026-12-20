@@ -44,8 +44,21 @@ its section of the specification matches the code.
   on one object and zoom, and returns a frame object the other tools accept; `paint_view_fill`
   stops at edges, at a radius and at a change of colour; `paint_view_stroke`, `view_pick` and
   `paint_replace` are new; painting on a picture takes `depth_mm` and can return the picture
-  after the change. Syntax checked against the application headers; **not yet built and not
-  yet tried against the running window.**
+  after the change. Built on Windows x64 and tried by an assistant connected to the server on
+  a figure of 1.2 million triangles: pictures and frames were exact, a painted project was
+  saved, reopened and read back identical. Left over: stains where `depth_mm` reached a
+  body lying behind, a fill that either flooded or left holes on a smooth model, dark colours
+  drawn flat.
+- Answer to the second trial: `depth_mm` stays on joined surface (`connected`), `only_over`
+  paints only over given colours, `dry_run` shows a painting without doing it,
+  `paint_view_fill` takes an outline (`within`) and several points, `view_render` has
+  `shading` `shape` and `edges` and lights dark colours, `view_pick` takes several points and
+  reports depth, `paint_info` counts zones, `paint_despeckle` removes small ones, and the
+  frame object carries its plate. Syntax checked against the application headers; **not yet
+  built and not yet tried against the running window.**
+- Known gap: a picture taken almost straight from above or below with `focus` was reported
+  cut at its borders; not reproduced by reading the code.
+- Known gap: `paint_despeckle` does not smooth jagged borders.
 - Known gap: undo right after `filament_remove` brings back painting that refers to the
   removed slot.
 - Known gap: importing a 3MF that does not come from Bambu Studio opens the colour

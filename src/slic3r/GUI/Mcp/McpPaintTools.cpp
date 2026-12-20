@@ -8,6 +8,8 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,6 +47,7 @@ constexpr int    DepthHighest  = 14;
 constexpr int    GridSize      = 1024;
 constexpr size_t PolygonPointsHighest = 256;
 constexpr unsigned int PictureSize    = 768;
+constexpr size_t IslandsListed        = 15;
 
 struct Target
 {
@@ -272,40 +275,184 @@ Coverage classify_polygon(const WorldTriangle &t, const ViewFrame &frame, const 
 
 // ---- Painting.
 
-struct Outcome
+constexpr int StateHighest = static_cast<int>(EnforcerBlockerType::ExtruderMax);
+
+// The selector of the Color Painting tool with access to its leaves: the pieces a triangle
+// of the mesh has been cut into where two colours meet inside it.
+class Painter : public TriangleSelector
 {
-    size_t triangles_touched{0};
-    bool   changed{false};
-    bool   detail_limited{false};
+public:
+    explicit Painter(const ModelVolume &volume) : TriangleSelector(volume.mesh()) { deserialize(volume.mmu_segmentation_facets.get_data(), false); }
+
+    // Triangles of the mesh; they come first in the list of triangles.
+    int  roots() const { return m_orig_size_indices; }
+    bool split(int index) const { return m_triangles[static_cast<size_t>(index)].is_split(); }
+    // Filament slot of a triangle that is not split, 0: not painted.
+    int  state(int index) const { return static_cast<int>(m_triangles[static_cast<size_t>(index)].get_state()); }
+    void set_leaf(int index, int new_state) { m_triangles[static_cast<size_t>(index)].set_state(static_cast<EnforcerBlockerType>(new_state)); }
+
+    std::array<Vec3f, 3> corners(int index) const
+    {
+        const auto &ids = m_triangles[static_cast<size_t>(index)].verts_idxs;
+        return {m_vertices[static_cast<size_t>(ids[0])].v, m_vertices[static_cast<size_t>(ids[1])].v, m_vertices[static_cast<size_t>(ids[2])].v};
+    }
+
+    template<class Visit> void for_each_leaf(int root, Visit visit) const
+    {
+        std::vector<int> open = {root};
+        while (!open.empty()) {
+            const int index = open.back();
+            open.pop_back();
+            const auto &triangle = m_triangles[static_cast<size_t>(index)];
+            if (!triangle.valid())
+                continue;
+            if (!triangle.is_split()) {
+                visit(index);
+                continue;
+            }
+            for (int child = 0; child <= triangle.number_of_split_sides(); ++child)
+                open.push_back(triangle.children[static_cast<size_t>(child)]);
+        }
+    }
+
+    // The slot that covers most of a triangle of the mesh.
+    int dominant_state(int root) const
+    {
+        if (!split(root))
+            return state(root);
+        std::array<double, StateHighest + 1> area{};
+        for_each_leaf(root, [&](int leaf) {
+            const std::array<Vec3f, 3> c = corners(leaf);
+            const int                  s = state(leaf);
+            if (s >= 0 && s <= StateHighest)
+                area[static_cast<size_t>(s)] += double((c[1] - c[0]).cross(c[2] - c[0]).norm());
+        });
+        return static_cast<int>(std::max_element(area.begin(), area.end()) - area.begin());
+    }
 };
 
-Outcome paint_volume(ModelVolume &volume, const Transform3d &world, int filament, double detail, const Classifier &classify, const std::vector<char> *paintable)
+// One model part being painted.
+struct Job
 {
-    Outcome             outcome;
-    const TriangleMesh &mesh  = volume.mesh();
-    const size_t        count = mesh.its.indices.size();
-    if (count == 0)
-        return outcome;
+    size_t                   part_idx{0};
+    ModelVolume *            volume{nullptr};
+    Transform3d              world{Transform3d::Identity()};
+    std::unique_ptr<Painter> painter;
+};
 
-    TriangleSelector selector(mesh);
-    selector.deserialize(volume.mmu_segmentation_facets.get_data(), false);
+Job make_job(const Target &target, size_t part_idx)
+{
+    Job job;
+    job.part_idx = part_idx;
+    job.volume   = target.object->volumes[part_idx];
+    job.world    = target.instance_matrix * job.volume->get_matrix();
+    job.painter.reset(new Painter(*job.volume));
+    return job;
+}
 
-    std::vector<int> start(count);
-    for (size_t i = 0; i < count; ++i)
-        start[i] = static_cast<int>(i);
+std::vector<Job> make_jobs(const Target &target)
+{
+    std::vector<Job> jobs;
+    for (size_t part_idx : target.parts)
+        if (!target.object->volumes[part_idx]->mesh().its.indices.empty())
+            jobs.push_back(make_job(target, part_idx));
+    return jobs;
+}
 
+WorldTriangle world_triangle(const Transform3d &world, const std::array<Vec3f, 3> &corners)
+{
+    return {world * corners[0].cast<double>(), world * corners[1].cast<double>(), world * corners[2].cast<double>()};
+}
+
+// Reads the optional "only_over" argument: for every slot whether painting over it is
+// allowed, index 0 being surface that is not painted. Empty when the argument is absent.
+std::vector<char> only_over_argument(const json &arguments)
+{
+    std::vector<char> allowed;
+    if (!has_argument(arguments, "only_over"))
+        return allowed;
+    const json &value = arguments.at("only_over");
+    const json  list  = value.is_array() ? value : json::array({value});
+    if (list.empty())
+        throw ToolError("Argument \"only_over\" must name at least one filament slot, or 0 for the surface that is not painted.");
+    allowed.assign(static_cast<size_t>(StateHighest) + 1, 0);
+    for (const json &entry : list) {
+        if (!entry.is_number_integer() || entry.get<long long>() < 0 || entry.get<long long>() > StateHighest)
+            throw ToolError("Argument \"only_over\" must be a list of filament slots; 0 stands for the surface that is not painted.");
+        allowed[static_cast<size_t>(entry.get<long long>())] = 1;
+    }
+    return allowed;
+}
+
+struct Tally
+{
+    size_t touched{0};
+    bool   limited{false};
+};
+
+// Paints what the classifier covers. mask, when given, names the triangles of the mesh that
+// may be painted. allowed, when not empty, names the slots that may be painted over.
+void paint_job(Job &job, int state, double detail, const Classifier &classify, const std::vector<char> *mask, const std::vector<char> &allowed, Tally &tally)
+{
+    Painter & painter = *job.painter;
+    const int count   = painter.roots();
+
+    // Triangles holding one colour go the usual way, cut along the edge of the region. Triangles
+    // that hold several colours already are repainted piece by piece, so that a stain is removed
+    // without touching the colour next to it.
+    std::vector<char>        narrowed;
+    std::vector<int>         mixed;
+    const std::vector<char> *paintable = mask;
+    if (!allowed.empty()) {
+        narrowed = mask != nullptr ? *mask : std::vector<char>(static_cast<size_t>(count), 1);
+        for (int f = 0; f < count; ++f) {
+            char &may = narrowed[static_cast<size_t>(f)];
+            if (!may)
+                continue;
+            if (painter.split(f)) {
+                mixed.push_back(f);
+                may = 0;
+            } else if (!allowed[static_cast<size_t>(painter.state(f))])
+                may = 0;
+        }
+        paintable = &narrowed;
+    }
+
+    std::vector<int> start(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i)
+        start[static_cast<size_t>(i)] = i;
+
+    const Transform3d &                             world    = job.world;
     const Transform3f                               trafo    = world.cast<float>();
     const TriangleSelector::RegionCoverageEvaluator coverage = [&world, &classify](const std::array<Vec3f, 3> &triangle) {
-        const WorldTriangle moved = {world * triangle[0].cast<double>(), world * triangle[1].cast<double>(), world * triangle[2].cast<double>()};
-        return classify(moved);
+        return classify(world_triangle(world, triangle));
     };
+    const TriangleSelector::RegionPaintResult result = painter.paint_region(start, coverage, static_cast<EnforcerBlockerType>(state), static_cast<float>(detail),
+                                                                            NodeBudget, DepthHighest, nullptr, paintable, &trafo);
+    tally.touched += result.facets_touched;
+    tally.limited |= result.node_budget_exhausted;
 
-    const TriangleSelector::RegionPaintResult result = selector.paint_region(start, coverage, static_cast<EnforcerBlockerType>(filament), static_cast<float>(detail),
-                                                                             NodeBudget, DepthHighest, nullptr, paintable, &trafo);
-    outcome.triangles_touched = result.facets_touched;
-    outcome.detail_limited    = result.node_budget_exhausted;
-    outcome.changed           = volume.mmu_segmentation_facets.set(selector);
-    return outcome;
+    for (int root : mixed) {
+        bool any = false;
+        painter.for_each_leaf(root, [&](int leaf) {
+            if (!allowed[static_cast<size_t>(painter.state(leaf))])
+                return;
+            const WorldTriangle t     = world_triangle(world, painter.corners(leaf));
+            const Coverage      cover = classify(t);
+            if (cover == Coverage::None)
+                return;
+            if (cover == Coverage::Partial) {
+                // A piece is not cut further: it goes with its middle.
+                const Vec3d middle = (t[0] + t[1] + t[2]) / 3.;
+                if (classify(WorldTriangle{middle, middle, middle}) == Coverage::None)
+                    return;
+            }
+            painter.set_leaf(leaf, state);
+            any = true;
+        });
+        if (any)
+            ++tally.touched;
+    }
 }
 
 void refresh_after_paint(Plater &plater, GLCanvas3D &canvas, size_t object_idx)
@@ -317,14 +464,64 @@ void refresh_after_paint(Plater &plater, GLCanvas3D &canvas, size_t object_idx)
     canvas.set_as_dirty();
 }
 
-json outcome_json(const Target &target, int filament, size_t touched, bool changed, bool limited)
+// A slot number no painting of these parts uses: a dry run paints with it, to tell the new
+// painting from the stored one.
+int unused_state(const std::vector<Job> &jobs)
+{
+    for (int state = StateHighest; state >= 1; --state) {
+        bool used = false;
+        for (const Job &job : jobs)
+            used |= job.painter->has_facets(static_cast<EnforcerBlockerType>(state));
+        if (!used)
+            return state;
+    }
+    throw ToolError("A dry run is not possible here: the painting of the object uses every slot number.");
+}
+
+double state_area(const Job &job, int state)
+{
+    const indexed_triangle_set piece = job.painter->get_facets(static_cast<EnforcerBlockerType>(state));
+    double                     area  = 0.;
+    for (const auto &tri : piece.indices)
+        area += triangle_area(job.world * piece.vertices[tri(0)].cast<double>(), job.world * piece.vertices[tri(1)].cast<double>(),
+                              job.world * piece.vertices[tri(2)].cast<double>());
+    return area;
+}
+
+// Stores the painting of the jobs. In a dry run nothing is stored: the area painted with
+// the dry state is measured and handed to the picture as an overlay.
+json finish_painting(Plater &plater, GLCanvas3D &canvas, const Target &target, std::vector<Job> &jobs, int filament, int state, bool dry, const Tally &tally,
+                     PictureOptions &picture)
 {
     json result;
     result["object"]            = target.object_idx + 1;
     result["filament"]          = filament;
-    result["triangles_touched"] = touched;
-    result["changed"]           = changed;
-    if (limited)
+    result["triangles_touched"] = tally.touched;
+    if (dry) {
+        double area = 0.;
+        for (const Job &job : jobs) {
+            area += state_area(job, state);
+            PictureOverlay overlay;
+            overlay.volume    = job.volume;
+            overlay.highlight = state;
+            job.painter->get_facets(overlay.per_state);
+            picture.overlays.push_back(std::move(overlay));
+        }
+        result["dry_run"]  = true;
+        result["changed"]  = false;
+        result["area_mm2"] = round3(area);
+        result["note"]     = "Nothing was changed. area_mm2 is the surface the same call without dry_run would paint; a picture shows it in vivid green.";
+        return result;
+    }
+
+    plater.take_snapshot("Color Painting");
+    bool changed = false;
+    for (Job &job : jobs)
+        changed |= job.volume->mmu_segmentation_facets.set(*job.painter);
+    if (changed)
+        refresh_after_paint(plater, canvas, target.object_idx);
+    result["changed"] = changed;
+    if (tally.limited)
         result["note"] = "The edge of the painted area is coarser than asked: the object reached the limit of subdivision. Paint smaller areas or use a larger detail_mm.";
     else if (!changed)
         result["note"] = "Nothing was painted: the area does not meet the surface of the object, or it already had this filament.";
@@ -361,9 +558,11 @@ json paint_shape(const json &arguments)
     const Target target   = target_argument(plater, arguments);
     const int    filament = filament_argument(arguments);
     const double detail   = detail_argument(arguments);
+    const bool   dry      = bool_argument(arguments, "dry_run", false);
 
-    const std::string shape = string_argument(arguments, "shape");
-    Classifier        classify;
+    const std::vector<char> allowed = only_over_argument(arguments);
+    const std::string       shape   = string_argument(arguments, "shape");
+    Classifier              classify;
     if (shape == "all") {
         classify = [](const WorldTriangle &) { return Coverage::Full; };
     } else if (shape == "height") {
@@ -402,23 +601,17 @@ json paint_shape(const json &arguments)
         }
     }
 
-    plater.take_snapshot("Color Painting");
-    size_t touched = 0;
-    bool   changed = false, limited = false;
-    for (size_t part_idx : target.parts) {
-        ModelVolume &     volume = *target.object->volumes[part_idx];
-        const Transform3d world  = target.instance_matrix * volume.get_matrix();
+    std::vector<Job> jobs  = make_jobs(target);
+    const int        state = dry ? unused_state(jobs) : filament;
+    Tally            tally;
+    for (Job &job : jobs) {
         std::vector<char> mask;
         if (facing)
-            mask = facing_mask(volume, world, direction, angle);
-        const Outcome outcome = paint_volume(volume, world, filament, detail, classify, facing ? &mask : nullptr);
-        touched += outcome.triangles_touched;
-        changed |= outcome.changed;
-        limited |= outcome.detail_limited;
+            mask = facing_mask(*job.volume, job.world, direction, angle);
+        paint_job(job, state, detail, classify, facing ? &mask : nullptr, allowed, tally);
     }
-    if (changed)
-        refresh_after_paint(plater, canvas, target.object_idx);
-    return outcome_json(target, filament, touched, changed, limited);
+    PictureOptions picture;
+    return finish_painting(plater, canvas, target, jobs, filament, state, dry, tally, picture);
 }
 
 std::vector<Vec2d> points_argument(const json &arguments, const char *name, size_t fewest)
@@ -441,15 +634,21 @@ std::vector<Vec2d> points_argument(const json &arguments, const char *name, size
     return points;
 }
 
-Vec2d point_argument(const json &arguments)
+// Reads "point", one position, or "points", several: positions inside the picture.
+std::vector<Vec2d> seeds_argument(const json &arguments)
 {
-    if (!has_argument(arguments, "point") || !arguments.at("point").is_array() || arguments.at("point").size() != 2 ||
-        !arguments.at("point")[0].is_number() || !arguments.at("point")[1].is_number())
-        throw ToolError("Argument \"point\" must be [x, y], fractions of the picture.");
-    const Vec2d point(arguments.at("point")[0].get<double>(), arguments.at("point")[1].get<double>());
-    if (!(point.x() >= 0. && point.x() < 1. && point.y() >= 0. && point.y() < 1.))
-        throw ToolError("Argument \"point\" must be inside the picture: both numbers from 0 to below 1.");
-    return point;
+    std::vector<Vec2d> seeds;
+    if (has_argument(arguments, "points"))
+        seeds = points_argument(arguments, "points", 1);
+    else if (has_argument(arguments, "point") && arguments.at("point").is_array() && arguments.at("point").size() == 2 && arguments.at("point")[0].is_number() &&
+             arguments.at("point")[1].is_number())
+        seeds.emplace_back(arguments.at("point")[0].get<double>(), arguments.at("point")[1].get<double>());
+    else
+        throw ToolError("Give \"point\" as [x, y], or \"points\" as a list of [x, y]: fractions of the picture.");
+    for (const Vec2d &seed : seeds)
+        if (!(seed.x() >= 0. && seed.x() < 1. && seed.y() >= 0. && seed.y() < 1.))
+            throw ToolError("Every point must be inside the picture: both numbers from 0 to below 1.");
+    return seeds;
 }
 
 // Triangles of a volume a painting on a picture may reach. depth_mm 0: the surface the
@@ -491,6 +690,46 @@ std::vector<char> surface_mask(const ModelVolume &volume, const Transform3d &wor
     return mask;
 }
 
+// Of the triangles in reach, those joined to the shown surface inside the region: walks from
+// the shown triangles the region meets over neighbours in reach the region meets. A nearby
+// body that only lies behind the region, without being joined to it there, is left out.
+std::vector<char> connected_mask(Job &job, const std::vector<char> &shown, const std::vector<char> &reach, const Classifier &classify)
+{
+    const indexed_triangle_set &its       = job.volume->mesh().its;
+    const int                   count     = static_cast<int>(its.indices.size());
+    const auto &                neighbors = job.painter->get_neighbors();
+    const Transform3d &         world     = job.world;
+
+    // 0: not asked yet, 1: the region meets the triangle, 2: it does not.
+    std::vector<char> met(static_cast<size_t>(count), 0);
+    const auto        meets = [&](int f) {
+        char &known = met[static_cast<size_t>(f)];
+        if (known == 0) {
+            const auto &        tri = its.indices[static_cast<size_t>(f)];
+            const WorldTriangle t   = {world * its.vertices[tri(0)].cast<double>(), world * its.vertices[tri(1)].cast<double>(), world * its.vertices[tri(2)].cast<double>()};
+            known                   = classify(t) != Coverage::None ? 1 : 2;
+        }
+        return known == 1;
+    };
+
+    std::vector<char> mask(static_cast<size_t>(count), 0);
+    std::vector<int>  queue;
+    for (int f = 0; f < count; ++f)
+        if (shown[static_cast<size_t>(f)] && meets(f)) {
+            mask[static_cast<size_t>(f)] = 1;
+            queue.push_back(f);
+        }
+    for (size_t head = 0; head < queue.size(); ++head)
+        for (int side = 0; side < 3; ++side) {
+            const int next = neighbors[static_cast<size_t>(queue[head])](side);
+            if (next < 0 || next >= count || mask[static_cast<size_t>(next)] || !reach[static_cast<size_t>(next)] || !meets(next))
+                continue;
+            mask[static_cast<size_t>(next)] = 1;
+            queue.push_back(next);
+        }
+    return mask;
+}
+
 double depth_argument(const json &arguments)
 {
     if (!has_argument(arguments, "depth_mm"))
@@ -501,10 +740,11 @@ double depth_argument(const json &arguments)
     return value;
 }
 
-void add_picture(json &result, Plater &plater, size_t plate_idx, const ViewFrame &frame, const json &arguments)
+// Adds the picture of the frame when asked for; a dry run always shows what it would paint.
+void add_picture(json &result, Plater &plater, size_t plate_idx, const ViewFrame &frame, const json &arguments, const PictureOptions &picture, bool dry)
 {
-    if (bool_argument(arguments, "return_image", false))
-        result["_image"] = json{{"data", render_picture(plater, plate_idx, frame, PictureSize)}, {"mimeType", "image/png"}};
+    if (dry || bool_argument(arguments, "return_image", false))
+        result["_image"] = json{{"data", render_picture(plater, plate_idx, frame, PictureSize, picture)}, {"mimeType", "image/png"}};
 }
 
 // Paints what a region drawn on a picture covers. make_classifier gets the frame of the picture.
@@ -512,12 +752,15 @@ json paint_on_picture(const json &arguments, const std::function<Classifier(cons
 {
     Plater &plater = require_plater();
     require_idle(plater);
-    GLCanvas3D & canvas   = require_canvas(plater);
-    const Target target   = target_argument(plater, arguments);
-    const int    filament = filament_argument(arguments);
-    const double detail   = detail_argument(arguments);
-    const bool   through  = bool_argument(arguments, "through", false);
-    const double depth_mm = depth_argument(arguments);
+    GLCanvas3D & canvas    = require_canvas(plater);
+    const Target target    = target_argument(plater, arguments);
+    const int    filament  = filament_argument(arguments);
+    const double detail    = detail_argument(arguments);
+    const bool   through   = bool_argument(arguments, "through", false);
+    const double depth_mm  = depth_argument(arguments);
+    const bool   connected = bool_argument(arguments, "connected", true);
+    const bool   dry       = bool_argument(arguments, "dry_run", false);
+    const std::vector<char> allowed = only_over_argument(arguments);
 
     size_t          plate_idx = 0;
     const ViewFrame frame     = frame_argument(plater, arguments, plate_idx);
@@ -527,27 +770,27 @@ json paint_on_picture(const json &arguments, const std::function<Classifier(cons
     if (!through)
         fill_depth_grid(grid, plater, plate_idx, frame);
 
-    plater.take_snapshot("Color Painting");
-    size_t touched = 0;
-    bool   changed = false, limited = false;
-    for (size_t part_idx : target.parts) {
-        ModelVolume &     volume = *target.object->volumes[part_idx];
-        const Transform3d world  = target.instance_matrix * volume.get_matrix();
+    std::vector<Job> jobs  = make_jobs(target);
+    const int        state = dry ? unused_state(jobs) : filament;
+    Tally            tally;
+    for (Job &job : jobs) {
         std::vector<char> mask;
-        if (!through)
-            mask = surface_mask(volume, world, frame, grid, grid.owner_of(target.object_idx, target.instance_idx, part_idx), depth_mm);
-        const Outcome outcome = paint_volume(volume, world, filament, detail, classify, through ? nullptr : &mask);
-        touched += outcome.triangles_touched;
-        changed |= outcome.changed;
-        limited |= outcome.detail_limited;
+        if (!through) {
+            const int owner_id = grid.owner_of(target.object_idx, target.instance_idx, job.part_idx);
+            mask               = surface_mask(*job.volume, job.world, frame, grid, owner_id, 0.);
+            if (depth_mm > 0.) {
+                const std::vector<char> reach = surface_mask(*job.volume, job.world, frame, grid, owner_id, depth_mm);
+                mask                          = connected ? connected_mask(job, mask, reach, classify) : reach;
+            }
+        }
+        paint_job(job, state, detail, classify, through ? nullptr : &mask, allowed, tally);
     }
-    if (changed)
-        refresh_after_paint(plater, canvas, target.object_idx);
 
-    json result     = outcome_json(target, filament, touched, changed, limited);
-    result["plate"] = plate_idx + 1;
-    result["frame"] = frame_json(frame);
-    add_picture(result, plater, plate_idx, frame, arguments);
+    PictureOptions picture;
+    json           result = finish_painting(plater, canvas, target, jobs, filament, state, dry, tally, picture);
+    result["plate"]       = plate_idx + 1;
+    result["frame"]       = frame_json(frame, plate_idx);
+    add_picture(result, plater, plate_idx, frame, arguments, picture, dry);
     return result;
 }
 
@@ -641,6 +884,7 @@ struct Hit
 {
     const GridOwner *owner{nullptr};
     int              facet{-1};
+    double           depth{0.};
     Vec3d            world{Vec3d::Zero()};
 };
 
@@ -648,11 +892,12 @@ Hit hit_argument(const DepthGrid &grid, const ViewFrame &frame, const Vec2d &poi
 {
     const size_t cell = grid.cell_of(point);
     if (grid.owner[cell] < 0)
-        throw ToolError("There is no object at this point of the picture.");
+        throw ToolError("There is no object at the point [" + std::to_string(point.x()) + ", " + std::to_string(point.y()) + "] of the picture.");
     Hit hit;
     hit.owner = &grid.owners[static_cast<size_t>(grid.owner[cell])];
     hit.facet = grid.facet[cell];
-    hit.world = frame.to_world(point, double(grid.depth[cell]));
+    hit.depth = double(grid.depth[cell]);
+    hit.world = frame.to_world(point, hit.depth);
     return hit;
 }
 
@@ -663,9 +908,15 @@ json paint_view_fill(const json &arguments)
     GLCanvas3D & canvas   = require_canvas(plater);
     const Target target   = target_argument(plater, arguments);
     const int    filament = filament_argument(arguments);
-    const Vec2d  point    = point_argument(arguments);
+    const bool   dry      = bool_argument(arguments, "dry_run", false);
+    const std::vector<Vec2d> seeds   = seeds_argument(arguments);
+    const std::vector<char>  allowed = only_over_argument(arguments);
 
-    double angle = 25.;
+    std::vector<Vec2d> within;
+    if (has_argument(arguments, "within"))
+        within = points_argument(arguments, "within", 3);
+    // Inside an outline the outline does the stopping, so the fill may cross folds.
+    double angle = within.empty() ? 25. : 180.;
     if (has_argument(arguments, "angle_deg")) {
         angle = number_argument(arguments, "angle_deg");
         if (angle <= 0. || angle > 180.)
@@ -683,28 +934,32 @@ json paint_view_fill(const json &arguments)
     const ViewFrame frame     = frame_argument(plater, arguments, plate_idx);
     DepthGrid       grid(GridSize);
     fill_depth_grid(grid, plater, plate_idx, frame);
-    const Hit hit = hit_argument(grid, frame, point);
-    if (hit.owner->object_idx != target.object_idx || std::find(target.parts.begin(), target.parts.end(), hit.owner->volume_idx) == target.parts.end())
-        throw ToolError("The point of the picture is on another object or part: object " + std::to_string(hit.owner->object_idx + 1) + ", part " +
-                        std::to_string(hit.owner->volume_idx + 1) + ".");
 
-    ModelVolume &               volume = *target.object->volumes[hit.owner->volume_idx];
-    const Transform3d           world  = target.instance_matrix * volume.get_matrix();
-    const indexed_triangle_set &its    = volume.mesh().its;
-    const int                   count  = static_cast<int>(its.indices.size());
-    if (hit.facet < 0 || hit.facet >= count)
-        throw ToolError("The surface at this point could not be found.");
+    std::vector<Hit> hits;
+    for (const Vec2d &seed : seeds) {
+        const Hit hit = hit_argument(grid, frame, seed);
+        if (hit.owner->object_idx != target.object_idx || std::find(target.parts.begin(), target.parts.end(), hit.owner->volume_idx) == target.parts.end())
+            throw ToolError("A point of the picture is on another object or part: object " + std::to_string(hit.owner->object_idx + 1) + ", part " +
+                            std::to_string(hit.owner->volume_idx + 1) + ".");
+        if (!hits.empty() && hit.owner->volume_idx != hits.front().owner->volume_idx)
+            throw ToolError("The points are on different parts of the object. Fill one part per call.");
+        hits.push_back(hit);
+    }
 
-    TriangleSelector selector(volume.mesh());
-    selector.deserialize(volume.mmu_segmentation_facets.get_data(), false);
-    const auto &triangles = selector.get_triangles();
-    const auto &neighbors = selector.get_neighbors();
+    std::vector<Job> jobs;
+    jobs.push_back(make_job(target, hits.front().owner->volume_idx));
+    Job &                       job     = jobs.front();
+    Painter &                   painter = *job.painter;
+    const indexed_triangle_set &its     = job.volume->mesh().its;
+    const int                   count   = static_cast<int>(its.indices.size());
+    const auto &                neighbors = painter.get_neighbors();
+    const int                   state     = dry ? unused_state(jobs) : filament;
 
     // Normal and centre of every triangle, in world space.
     std::vector<Vec3d> normals(static_cast<size_t>(count), Vec3d::Zero()), centres(static_cast<size_t>(count));
     for (int f = 0; f < count; ++f) {
         const auto &tri = its.indices[static_cast<size_t>(f)];
-        const Vec3d a = world * its.vertices[tri(0)].cast<double>(), b = world * its.vertices[tri(1)].cast<double>(), c = world * its.vertices[tri(2)].cast<double>();
+        const Vec3d a = job.world * its.vertices[tri(0)].cast<double>(), b = job.world * its.vertices[tri(1)].cast<double>(), c = job.world * its.vertices[tri(2)].cast<double>();
         const Vec3d normal = (b - a).cross(c - a);
         const double length = normal.norm();
         if (length > 1e-12)
@@ -713,83 +968,89 @@ json paint_view_fill(const json &arguments)
     }
 
     // -1: the triangle holds more than one colour already.
-    const auto state_of = [&triangles](int f) { return triangles[static_cast<size_t>(f)].is_split() ? -1 : static_cast<int>(triangles[static_cast<size_t>(f)].get_state()); };
-    const int    seed_state = state_of(hit.facet);
-    const double limit      = std::cos(angle * M_PI / 180.);
-    const Vec3d  seed       = centres[static_cast<size_t>(hit.facet)];
+    const auto   state_of = [&painter](int f) { return painter.split(f) ? -1 : painter.state(f); };
+    const double limit    = std::cos(angle * M_PI / 180.);
 
     std::vector<char> taken(static_cast<size_t>(count), 0);
-    std::vector<int>  queue = {hit.facet};
-    taken[static_cast<size_t>(hit.facet)] = 1;
-    for (size_t head = 0; head < queue.size(); ++head) {
-        const int f = queue[head];
-        for (int side = 0; side < 3; ++side) {
-            const int next = neighbors[static_cast<size_t>(f)](side);
-            if (next < 0 || next >= count || taken[static_cast<size_t>(next)])
-                continue;
-            if (normals[static_cast<size_t>(f)].dot(normals[static_cast<size_t>(next)]) < limit)
-                continue;
-            if (radius > 0. && (centres[static_cast<size_t>(next)] - seed).norm() > radius)
-                continue;
-            if (stop_at_colour && seed_state >= 0 && state_of(next) != seed_state)
-                continue;
-            taken[static_cast<size_t>(next)] = 1;
-            queue.push_back(next);
+    std::vector<int>  queue;
+    for (const Hit &hit : hits) {
+        if (hit.facet < 0 || hit.facet >= count)
+            throw ToolError("The surface at a point could not be found.");
+        if (taken[static_cast<size_t>(hit.facet)])
+            continue;
+        const int   seed_state = state_of(hit.facet);
+        const Vec3d seed       = centres[static_cast<size_t>(hit.facet)];
+        size_t      head       = queue.size();
+        queue.push_back(hit.facet);
+        taken[static_cast<size_t>(hit.facet)] = 1;
+        for (; head < queue.size(); ++head) {
+            const int f = queue[head];
+            for (int side = 0; side < 3; ++side) {
+                const int next = neighbors[static_cast<size_t>(f)](side);
+                if (next < 0 || next >= count || taken[static_cast<size_t>(next)])
+                    continue;
+                if (normals[static_cast<size_t>(f)].dot(normals[static_cast<size_t>(next)]) < limit)
+                    continue;
+                if (radius > 0. && (centres[static_cast<size_t>(next)] - seed).norm() > radius)
+                    continue;
+                const int next_state = state_of(next);
+                if (!allowed.empty()) {
+                    if (next_state < 0 || !allowed[static_cast<size_t>(next_state)])
+                        continue;
+                } else if (stop_at_colour && seed_state >= 0 && next_state != seed_state)
+                    continue;
+                if (!within.empty() && !point_in_polygon(within, frame.to_image(centres[static_cast<size_t>(next)])))
+                    continue;
+                taken[static_cast<size_t>(next)] = 1;
+                queue.push_back(next);
+            }
         }
     }
 
     double area = 0.;
     for (int f : queue) {
         const auto &tri = its.indices[static_cast<size_t>(f)];
-        area += triangle_area(world * its.vertices[tri(0)].cast<double>(), world * its.vertices[tri(1)].cast<double>(), world * its.vertices[tri(2)].cast<double>());
-        selector.set_facet(f, static_cast<EnforcerBlockerType>(filament));
+        area += triangle_area(job.world * its.vertices[tri(0)].cast<double>(), job.world * its.vertices[tri(1)].cast<double>(), job.world * its.vertices[tri(2)].cast<double>());
+        painter.set_facet(f, static_cast<EnforcerBlockerType>(state));
     }
 
-    plater.take_snapshot("Color Painting");
-    const bool changed = volume.mmu_segmentation_facets.set(selector);
-    if (changed)
-        refresh_after_paint(plater, canvas, target.object_idx);
-
-    json result;
-    result["object"]            = target.object_idx + 1;
-    result["part"]              = hit.owner->volume_idx + 1;
-    result["filament"]          = filament;
-    result["plate"]             = plate_idx + 1;
-    result["frame"]             = frame_json(frame);
-    result["triangles_touched"] = queue.size();
-    result["area_mm2"]          = round3(area);
-    result["changed"]           = changed;
-    result["note"]              = "The fill stops at edges sharper than angle_deg, at max_radius_mm from the point and, with stop_at_colour, where the "
-                                  "colour changes. If it spread too far use undo and a smaller angle_deg or max_radius_mm.";
-    add_picture(result, plater, plate_idx, frame, arguments);
+    Tally tally;
+    tally.touched = queue.size();
+    PictureOptions picture;
+    json           result = finish_painting(plater, canvas, target, jobs, filament, state, dry, tally, picture);
+    result["part"]        = job.part_idx + 1;
+    result["plate"]       = plate_idx + 1;
+    result["frame"]       = frame_json(frame, plate_idx);
+    result["area_mm2"]    = round3(area);
+    if (!dry)
+        result["note"] = "The fill stops at edges sharper than angle_deg, at the outline given as within, at max_radius_mm from its point and where the "
+                         "colour changes. If it spread too far use undo and try again with dry_run, which shows the area without painting.";
+    add_picture(result, plater, plate_idx, frame, arguments, picture, dry);
     return result;
 }
 
-json view_pick(const json &arguments)
+json pick_json(Plater &plater, const DepthGrid &grid, const ViewFrame &frame, const Vec2d &point)
 {
-    Plater &        plater = require_plater();
-    const Vec2d     point  = point_argument(arguments);
-    size_t          plate_idx = 0;
-    const ViewFrame frame     = frame_argument(plater, arguments, plate_idx);
-    DepthGrid       grid(GridSize);
-    fill_depth_grid(grid, plater, plate_idx, frame);
+    json result;
+    result["point"] = json::array({round3(point.x()), round3(point.y())});
     const size_t cell = grid.cell_of(point);
-    if (grid.owner[cell] < 0)
-        return json{{"plate", plate_idx + 1}, {"hit", false}, {"note", "There is no object at this point of the picture."}};
+    if (grid.owner[cell] < 0) {
+        result["hit"] = false;
+        return result;
+    }
     const Hit hit = hit_argument(grid, frame, point);
 
     const ModelObject *object = plater.model().objects[hit.owner->object_idx];
     const ModelVolume &volume = *object->volumes[hit.owner->volume_idx];
     const indexed_triangle_set &its = volume.mesh().its;
 
-    json result;
-    result["plate"]    = plate_idx + 1;
     result["hit"]      = true;
     result["object"]   = hit.owner->object_idx + 1;
     result["name"]     = object->name;
     result["instance"] = hit.owner->instance_idx + 1;
     result["part"]     = hit.owner->volume_idx + 1;
     result["position"] = vec3_json(hit.world);
+    result["depth_mm"] = round3(hit.depth);
 
     const int base = std::max(1, volume.extruder_id());
     int       slot = base;
@@ -823,7 +1084,204 @@ json view_pick(const json &arguments)
     }
     result["filament"] = slot;
     result["painted"]  = painted;
-    result["frame"]    = frame_json(frame);
+    return result;
+}
+
+json view_pick(const json &arguments)
+{
+    Plater &                 plater = require_plater();
+    const std::vector<Vec2d> points = seeds_argument(arguments);
+    size_t                   plate_idx = 0;
+    const ViewFrame          frame     = frame_argument(plater, arguments, plate_idx);
+    DepthGrid                grid(GridSize);
+    fill_depth_grid(grid, plater, plate_idx, frame);
+
+    json result;
+    if (has_argument(arguments, "points")) {
+        json picks = json::array();
+        for (const Vec2d &point : points)
+            picks.push_back(pick_json(plater, grid, frame, point));
+        result["picks"] = std::move(picks);
+    } else {
+        result = pick_json(plater, grid, frame, points.front());
+        if (!result.at("hit").get<bool>())
+            result["note"] = "There is no object at this point of the picture.";
+    }
+    result["plate"] = plate_idx + 1;
+    result["frame"] = frame_json(frame, plate_idx);
+    result["depth_note"] = "depth_mm is the distance along the viewing direction, larger is farther from the camera: two points on one "
+                           "body have close values, a jump tells another body behind.";
+    return result;
+}
+
+// ---- Zones: patches of one colour.
+
+struct Zone
+{
+    int    state{0};
+    double area{0.};
+    Vec3d  centre{Vec3d::Zero()};
+    size_t triangles{0};
+};
+
+struct Zones
+{
+    std::vector<int>    state;  // per triangle of the mesh: the slot covering most of it
+    std::vector<int>    label;  // per triangle of the mesh: its zone
+    std::vector<double> area;   // per triangle of the mesh, mm2
+    std::vector<Zone>   zones;
+};
+
+// Splits the surface of a part into zones: joined triangles of the same colour. A triangle
+// holding several colours counts with the one covering most of it.
+Zones find_zones(Job &job)
+{
+    Painter &                   painter   = *job.painter;
+    const indexed_triangle_set &its       = job.volume->mesh().its;
+    const int                   count     = painter.roots();
+    const auto &                neighbors = painter.get_neighbors();
+
+    Zones result;
+    result.state.resize(static_cast<size_t>(count));
+    result.area.resize(static_cast<size_t>(count));
+    result.label.assign(static_cast<size_t>(count), -1);
+    std::vector<Vec3d> centres(static_cast<size_t>(count));
+    for (int f = 0; f < count; ++f) {
+        const auto &tri = its.indices[static_cast<size_t>(f)];
+        const Vec3d a = job.world * its.vertices[tri(0)].cast<double>(), b = job.world * its.vertices[tri(1)].cast<double>(), c = job.world * its.vertices[tri(2)].cast<double>();
+        result.state[static_cast<size_t>(f)] = painter.dominant_state(f);
+        result.area[static_cast<size_t>(f)]  = triangle_area(a, b, c);
+        centres[static_cast<size_t>(f)]      = (a + b + c) / 3.;
+    }
+
+    std::vector<int> queue;
+    for (int first = 0; first < count; ++first) {
+        if (result.label[static_cast<size_t>(first)] >= 0)
+            continue;
+        const int id = static_cast<int>(result.zones.size());
+        Zone      zone;
+        zone.state = result.state[static_cast<size_t>(first)];
+        Vec3d sum  = Vec3d::Zero();
+        queue.assign(1, first);
+        result.label[static_cast<size_t>(first)] = id;
+        for (size_t head = 0; head < queue.size(); ++head) {
+            const int    f = queue[head];
+            const double a = result.area[static_cast<size_t>(f)];
+            zone.area += a;
+            sum += centres[static_cast<size_t>(f)] * a;
+            ++zone.triangles;
+            for (int side = 0; side < 3; ++side) {
+                const int next = neighbors[static_cast<size_t>(f)](side);
+                if (next < 0 || next >= count || result.label[static_cast<size_t>(next)] >= 0 || result.state[static_cast<size_t>(next)] != zone.state)
+                    continue;
+                result.label[static_cast<size_t>(next)] = id;
+                queue.push_back(next);
+            }
+        }
+        zone.centre = zone.area > 1e-12 ? Vec3d(sum / zone.area) : centres[static_cast<size_t>(first)];
+        result.zones.push_back(zone);
+    }
+    return result;
+}
+
+json paint_despeckle(const json &arguments)
+{
+    Plater &plater = require_plater();
+    require_idle(plater);
+    GLCanvas3D & canvas = require_canvas(plater);
+    const Target target = target_argument(plater, arguments);
+    const bool   dry    = bool_argument(arguments, "dry_run", false);
+    const std::vector<char> allowed = only_over_argument(arguments);
+
+    double largest = 2.;
+    if (has_argument(arguments, "max_area_mm2")) {
+        largest = number_argument(arguments, "max_area_mm2");
+        if (largest <= 0. || largest > 10000.)
+            throw ToolError("Argument \"max_area_mm2\" must be larger than 0 and at most 10000.");
+    }
+
+    std::vector<Job> jobs = make_jobs(target);
+    size_t           removed = 0, kept = 0;
+    double           area    = 0.;
+    json             examples = json::array();
+    for (Job &job : jobs) {
+        if (job.volume->mmu_segmentation_facets.empty())
+            continue;
+        const Zones zones     = find_zones(job);
+        const auto &neighbors = job.painter->get_neighbors();
+        const int   count     = job.painter->roots();
+        const auto  small     = [&](int zone) {
+            const Zone &z = zones.zones[static_cast<size_t>(zone)];
+            return z.area < largest && (allowed.empty() || allowed[static_cast<size_t>(z.state)]);
+        };
+
+        // Every small zone takes the colour most of its border touches, counting only zones that stay.
+        std::map<int, std::map<int, int>> votes;
+        for (int f = 0; f < count; ++f) {
+            const int zone = zones.label[static_cast<size_t>(f)];
+            if (!small(zone))
+                continue;
+            for (int side = 0; side < 3; ++side) {
+                const int next = neighbors[static_cast<size_t>(f)](side);
+                if (next < 0 || next >= count)
+                    continue;
+                const int other = zones.label[static_cast<size_t>(next)];
+                if (other != zone && !small(other))
+                    ++votes[zone][zones.state[static_cast<size_t>(next)]];
+            }
+        }
+        std::vector<int> new_state(zones.zones.size(), -1);
+        for (size_t zone = 0; zone < zones.zones.size(); ++zone) {
+            if (!small(static_cast<int>(zone)))
+                continue;
+            const auto found = votes.find(static_cast<int>(zone));
+            if (found == votes.end()) {
+                ++kept;
+                continue;
+            }
+            int best = -1, best_votes = 0;
+            for (const auto &vote : found->second)
+                if (vote.second > best_votes) {
+                    best       = vote.first;
+                    best_votes = vote.second;
+                }
+            new_state[zone] = best;
+            ++removed;
+            area += zones.zones[zone].area;
+            if (examples.size() < 20)
+                examples.push_back(json{{"part", job.part_idx + 1},
+                                        {"filament", zones.zones[zone].state},
+                                        {"becomes", best},
+                                        {"area_mm2", round3(zones.zones[zone].area)},
+                                        {"position", vec3_json(zones.zones[zone].centre)}});
+        }
+        if (!dry)
+            for (int f = 0; f < count; ++f) {
+                const int to = new_state[static_cast<size_t>(zones.label[static_cast<size_t>(f)])];
+                if (to >= 0)
+                    job.painter->set_facet(f, static_cast<EnforcerBlockerType>(to));
+            }
+    }
+
+    bool changed = false;
+    if (!dry && removed > 0) {
+        plater.take_snapshot("Color Painting");
+        for (Job &job : jobs)
+            changed |= job.volume->mmu_segmentation_facets.set(*job.painter);
+        if (changed)
+            refresh_after_paint(plater, canvas, target.object_idx);
+    }
+    json result;
+    result["object"]        = target.object_idx + 1;
+    result["max_area_mm2"]  = largest;
+    result["zones_removed"] = removed;
+    result["area_mm2"]      = round3(area);
+    result["zones_left"]    = kept;
+    result["examples"]      = std::move(examples);
+    result["dry_run"]       = dry;
+    result["changed"]       = changed;
+    result["note"]          = "A removed zone took the colour most of its border touches; filament 0 is surface that is not painted. zones_left are small "
+                              "zones touching only other small zones. Borders are not smoothed.";
     return result;
 }
 
@@ -887,6 +1345,7 @@ json paint_info(const json &arguments)
 {
     Plater &     plater = require_plater();
     const Target target = target_argument(plater, arguments);
+    const bool   islands = bool_argument(arguments, "islands", false);
 
     json parts = json::array();
     for (size_t part_idx : target.parts) {
@@ -922,11 +1381,37 @@ json paint_info(const json &arguments)
         item["surface_mm2"]       = round3(total);
         item["painted"]           = std::move(painted);
         item["unpainted_mm2"]     = round3(std::max(0., total - painted_area));
+
+        if (islands && !its.indices.empty()) {
+            Job         job   = make_job(target, part_idx);
+            const Zones zones = find_zones(job);
+            std::map<int, size_t> per_slot;
+            std::vector<size_t>   order(zones.zones.size());
+            for (size_t i = 0; i < zones.zones.size(); ++i) {
+                ++per_slot[zones.zones[i].state];
+                order[i] = i;
+            }
+            std::sort(order.begin(), order.end(), [&zones](size_t l, size_t r) { return zones.zones[l].area < zones.zones[r].area; });
+            json counts = json::array();
+            for (const auto &entry : per_slot)
+                counts.push_back(json{{"filament", entry.first}, {"zones", entry.second}});
+            json smallest = json::array();
+            for (size_t i = 0; i < order.size() && i < IslandsListed; ++i) {
+                const Zone &zone = zones.zones[order[i]];
+                smallest.push_back(json{{"filament", zone.state}, {"area_mm2", round3(zone.area)}, {"triangles", zone.triangles}, {"position", vec3_json(zone.centre)}});
+            }
+            item["zones"]          = std::move(counts);
+            item["smallest_zones"] = std::move(smallest);
+        }
         parts.push_back(std::move(item));
     }
-    return json{{"object", target.object_idx + 1},
-                {"parts", std::move(parts)},
-                {"note", "Unpainted surface is printed with the filament of the object or part, see object_info."}};
+    json result = json{{"object", target.object_idx + 1},
+                       {"parts", std::move(parts)},
+                       {"note", "Unpainted surface is printed with the filament of the object or part, see object_info."}};
+    if (islands)
+        result["zones_note"] = "A zone is a joined patch of one colour; filament 0 is surface that is not painted. Many zones of a slot, or very small "
+                               "ones, are stains: look at their position with view_render, remove them with paint_despeckle.";
+    return result;
 }
 
 } // namespace
@@ -946,6 +1431,16 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
                                         {"description", "How far behind the surface the picture shows the painting reaches, in mm. Default 0: only that surface. "
                                                         "1 to 3 closes folds and the sides of thin features."}};
     const json through_property  = json{{"type", "boolean"}, {"description", "Paint everything behind as well, with no limit. Default false."}};
+    const json connected_property = json{{"type", "boolean"},
+                                         {"description", "With depth_mm: reach only surface joined, inside the painted region, to the surface the picture shows, so "
+                                                         "that another body lying close behind stays clean. Default true."}};
+    const json only_property     = json{{"type", "array"}, {"items", json{{"type", "integer"}, {"minimum", 0}}}, {"minItems", 1},
+                                        {"description", "Paint only where the surface has one of these filament slots now; 0 stands for surface that is "
+                                                        "not painted. Example: filament 1 with only_over [4] turns what is slot 4 inside the area back into "
+                                                        "slot 1 and touches nothing else. Use it to remove halos and stripes next to another colour."}};
+    const json dry_property      = json{{"type", "boolean"},
+                                        {"description", "Change nothing: answer with area_mm2, the surface that would be painted, and with a picture that "
+                                                        "shows it in vivid green. Default false."}};
     const std::string picture_note = std::string(" The picture is described as for view_render: pass the frame object it returned, or the same "
                                                  "plate, view, azimuth_deg, elevation_deg, focus and zoom. ");
 
@@ -956,6 +1451,8 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
         properties["instance"]     = instance_property;
         properties["filament"]     = filament_property;
         properties["return_image"] = image_property;
+        properties["only_over"]    = only_property;
+        properties["dry_run"]      = dry_property;
         add_view_properties(properties);
         return make_schema(std::move(properties), std::move(required));
     };
@@ -963,8 +1460,10 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
     registry.add(Tool{
         "paint_info",
         "Tells how the surface of an object is painted: for every model part its number of triangles, its surface in mm2 and "
-        "the surface painted with each filament slot. Read-only.",
-        make_schema(json{{"object", object_property}, {"part", part_property}}, json::array({"object"})),
+        "the surface painted with each filament slot. With islands true it also counts the zones, the separate patches, of every "
+        "slot and lists the smallest ones with their position in mm: that is where stains are left. Read-only.",
+        make_schema(json{{"object", object_property}, {"part", part_property}, {"instance", instance_property}, {"islands", json{{"type", "boolean"}}}},
+                    json::array({"object"})),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_info(arguments); }); }});
 
     registry.add(Tool{
@@ -988,6 +1487,8 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
                          {"radius", json{{"type", "number"}}},
                          {"facing", vec3_property},
                          {"facing_angle_deg", json{{"type", "number"}}},
+                         {"only_over", only_property},
+                         {"dry_run", dry_property},
                          {"detail_mm", detail_property}},
                     json::array({"object", "filament", "shape"})),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_shape(arguments); }); }});
@@ -995,11 +1496,14 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
     registry.add(Tool{
         "paint_view_polygon",
         "Paints with a filament slot the part of an object that lies inside a polygon drawn on a picture from view_render." + picture_note +
-            "By default only the surface the picture shows is painted; depth_mm reaches a little behind it and through paints "
-            "everything behind. Triangles crossed by the outline are cut finer, down to detail_mm. Can be undone.",
+            "By default only the surface the picture shows is painted; depth_mm reaches a little behind it, staying on surface "
+            "joined to the shown one unless connected is false, and through paints everything behind. only_over limits the "
+            "painting to surface of given colours; dry_run shows the area without painting. Triangles crossed by the outline "
+            "are cut finer, down to detail_mm. Can be undone.",
         picture_schema(json{{"polygon", json{{"type", "array"}, {"items", point_property}, {"minItems", 3}, {"maxItems", PolygonPointsHighest},
                                              {"description", "Outline as [x, y] points in order, fractions of the picture."}}},
                             {"depth_mm", depth_property},
+                            {"connected", connected_property},
                             {"through", through_property},
                             {"detail_mm", detail_property}},
                        json::array({"object", "filament", "polygon"})),
@@ -1009,10 +1513,11 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
         "paint_view_stroke",
         "Paints with a filament slot along a line drawn on a picture from view_render, like a brush stroke: points is the line "
         "as [x, y] fractions of the picture, one point for a dot, and width_mm its width on the object. Good for borders, thin "
-        "bands and touching up." + picture_note + "depth_mm, through and detail_mm work as for paint_view_polygon. Can be undone.",
+        "bands and touching up." + picture_note + "depth_mm, connected, through, only_over, dry_run and detail_mm work as for paint_view_polygon. Can be undone.",
         picture_schema(json{{"points", json{{"type", "array"}, {"items", point_property}, {"minItems", 1}, {"maxItems", PolygonPointsHighest}}},
                             {"width_mm", json{{"type", "number"}, {"minimum", 0.1}, {"maximum", 200}}},
                             {"depth_mm", depth_property},
+                            {"connected", connected_property},
                             {"through", through_property},
                             {"detail_mm", detail_property}},
                        json::array({"object", "filament", "points", "width_mm"})),
@@ -1020,27 +1525,36 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
 
     registry.add(Tool{
         "paint_view_fill",
-        "Paints with a filament slot the area around one point of a picture from view_render, up to its edges: it starts on the "
-        "surface shown at the point and spreads from triangle to triangle while the angle between neighbours stays below "
-        "angle_deg (default 25), within max_radius_mm of the point if given, and, unless stop_at_colour is false, only over "
-        "surface of the colour found at the point. Whole triangles are painted. Good for areas bounded by real edges of the "
-        "model, such as a belt or a cuff; on smooth surface give max_radius_mm." + picture_note + "Can be undone.",
+        "Paints with a filament slot the area around one point of a picture from view_render, or around several given as points: "
+        "it starts on the surface shown there and spreads from triangle to triangle while the angle between neighbours stays "
+        "below angle_deg, within max_radius_mm of its point if given, and, unless stop_at_colour is false, only over surface of "
+        "the colour found at the point (or of the colours in only_over). With within, an outline drawn on the picture, the "
+        "fill never leaves the outline, and angle_deg defaults to 180 instead of 25: this is the sure way on smooth models, "
+        "where no angle fits. Whole triangles are painted. Try it with dry_run first; view_render with edges shows where a "
+        "given angle_deg stops." + picture_note + "Can be undone.",
         picture_schema(json{{"point", point_property},
+                            {"points", json{{"type", "array"}, {"items", point_property}, {"minItems", 1}, {"maxItems", PolygonPointsHighest},
+                                            {"description", "Several starting points instead of point, all on one part."}}},
                             {"angle_deg", json{{"type", "number"}}},
                             {"max_radius_mm", json{{"type", "number"}}},
-                            {"stop_at_colour", json{{"type", "boolean"}, {"description", "Do not spread over surface of another colour. Default true."}}}},
-                       json::array({"object", "filament", "point"})),
+                            {"stop_at_colour", json{{"type", "boolean"}, {"description", "Do not spread over surface of another colour. Default true."}}},
+                            {"within", json{{"type", "array"}, {"items", point_property}, {"minItems", 3}, {"maxItems", PolygonPointsHighest},
+                                            {"description", "Outline as [x, y] points on the picture that the fill must stay inside."}}}},
+                       json::array({"object", "filament"})),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_view_fill(arguments); }); }});
 
     {
-        json properties = json{{"point", point_property}};
+        json properties = json{{"point", point_property},
+                               {"points", json{{"type", "array"}, {"items", point_property}, {"minItems", 1}, {"maxItems", PolygonPointsHighest},
+                                               {"description", "Several positions instead of point; the answer then holds picks, one per position."}}}};
         add_view_properties(properties);
         registry.add(Tool{
             "view_pick",
             "Tells what a picture from view_render shows at one point: the object, instance and part, the position on the surface "
-            "in world coordinates in mm, the direction the surface faces, and the filament slot it is printed with there (painted "
-            "or not)." + picture_note + "Read-only.",
-            make_schema(std::move(properties), json::array({"point"})),
+            "in world coordinates in mm, the direction the surface faces, the filament slot it is printed with there (painted "
+            "or not), and depth_mm, the distance along the viewing direction: a jump of depth_mm between two points tells "
+            "they are on different bodies." + picture_note + "Read-only.",
+            make_schema(std::move(properties)),
             [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return view_pick(arguments); }); }});
     }
 
@@ -1051,6 +1565,21 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
         make_schema(json{{"object", object_property}, {"part", part_property}, {"from", json{{"type", "integer"}, {"minimum", 0}}}, {"filament", filament_property}},
                     json::array({"object", "filament"})),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_replace(arguments); }); }});
+
+    registry.add(Tool{
+        "paint_despeckle",
+        "Cleans the colour painting of an object: every zone, a joined patch of one colour, smaller than max_area_mm2 "
+        "(default 2) takes the colour most of its border touches. only_over limits it to zones of given slots, 0 being "
+        "surface left unpainted. dry_run only counts and lists them. Small details painted on purpose, such as eyes, go too "
+        "if they are below the size: check with dry_run or paint_info islands first. Can be undone.",
+        make_schema(json{{"object", object_property},
+                         {"part", part_property},
+                         {"instance", instance_property},
+                         {"max_area_mm2", json{{"type", "number"}}},
+                         {"only_over", only_property},
+                         {"dry_run", json{{"type", "boolean"}}}},
+                    json::array({"object"})),
+        [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_despeckle(arguments); }); }});
 
     registry.add(Tool{
         "paint_clear",

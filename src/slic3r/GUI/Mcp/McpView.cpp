@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 
 #include <boost/beast/core/detail/base64.hpp>
@@ -126,8 +127,11 @@ struct Canvas
     int                        size;
     std::vector<float>         depth;
     std::vector<unsigned char> pixels;
+    std::vector<char>          marked; // cells a line has been drawn on
 
-    explicit Canvas(int cells) : size(cells), depth(size_t(cells) * cells, std::numeric_limits<float>::max()), pixels(size_t(cells) * cells * 3, 0) {}
+    explicit Canvas(int cells)
+        : size(cells), depth(size_t(cells) * cells, std::numeric_limits<float>::max()), pixels(size_t(cells) * cells * 3, 0), marked(size_t(cells) * cells, 0)
+    {}
 
     void clear(const Vec3d &colour)
     {
@@ -148,6 +152,33 @@ struct Canvas
             pixels[cell * 3]     = colour[0];
             pixels[cell * 3 + 1] = colour[1];
             pixels[cell * 3 + 2] = colour[2];
+        }
+    }
+
+    // A line over what is drawn already, where it is not hidden: light on dark surface, dark on light.
+    void line(const Vec2d &a, const Vec2d &b, double da, double db, double bias, int thickness)
+    {
+        const Vec2d  ga = a * double(size), gb = b * double(size);
+        const int    steps = std::max(1, static_cast<int>(std::ceil(std::max(std::abs(gb.x() - ga.x()), std::abs(gb.y() - ga.y())))));
+        if (steps > 4 * size)
+            return;
+        for (int i = 0; i <= steps; ++i) {
+            const double t = double(i) / steps;
+            const int    cx = static_cast<int>(std::floor(ga.x() + (gb.x() - ga.x()) * t)), cy = static_cast<int>(std::floor(ga.y() + (gb.y() - ga.y()) * t));
+            const float  value = static_cast<float>(da + (db - da) * t - bias);
+            for (int dy = 0; dy < thickness; ++dy)
+                for (int dx = 0; dx < thickness; ++dx) {
+                    const int x = cx + dx, y = cy + dy;
+                    if (x < 0 || y < 0 || x >= size || y >= size)
+                        continue;
+                    const size_t cell = size_t(y) * size + x;
+                    if (value > depth[cell] || marked[cell])
+                        continue;
+                    marked[cell]             = 1;
+                    const int           sum  = pixels[cell * 3] + pixels[cell * 3 + 1] + pixels[cell * 3 + 2];
+                    const unsigned char tone = sum < 330 ? 245 : 15;
+                    pixels[cell * 3] = pixels[cell * 3 + 1] = pixels[cell * 3 + 2] = tone;
+                }
         }
     }
 
@@ -192,12 +223,75 @@ void draw_mesh(Canvas &canvas, const ViewFrame &frame, const indexed_triangle_se
         if (length < 1e-12)
             continue;
         normal /= length;
-        const double shade = 0.38 + 0.62 * std::abs(normal.dot(light));
-        canvas.triangle(frame.to_image(a), frame.to_image(b), frame.to_image(c), frame.depth(a), frame.depth(b), frame.depth(c), colour * shade);
+        // The added light keeps the relief readable on dark colours, where scaling alone gives flat black.
+        const double lit   = std::abs(normal.dot(light));
+        const double shade = 0.38 + 0.62 * lit;
+        const double added = 0.16 * lit * lit;
+        canvas.triangle(frame.to_image(a), frame.to_image(b), frame.to_image(c), frame.depth(a), frame.depth(b), frame.depth(c),
+                        colour * shade + Vec3d(added, added, added));
+    }
+}
+
+// Draws the edges of a mesh where the surface turns by more than an angle, and its open borders.
+void draw_edges(Canvas &canvas, const ViewFrame &frame, const indexed_triangle_set &its, const Transform3d &world, double angle_deg, int thickness)
+{
+    struct Side
+    {
+        uint64_t key;
+        int      face;
+    };
+    std::vector<Vec3d> points(its.vertices.size());
+    for (size_t i = 0; i < its.vertices.size(); ++i)
+        points[i] = world * its.vertices[i].cast<double>();
+    std::vector<Vec3d> normals(its.indices.size(), Vec3d::Zero());
+    std::vector<Side>  sides;
+    sides.reserve(its.indices.size() * 3);
+    for (size_t f = 0; f < its.indices.size(); ++f) {
+        const auto & tri    = its.indices[f];
+        const Vec3d  normal = (points[tri(1)] - points[tri(0)]).cross(points[tri(2)] - points[tri(0)]);
+        const double length = normal.norm();
+        if (length < 1e-12)
+            continue;
+        normals[f] = normal / length;
+        for (int side = 0; side < 3; ++side) {
+            const uint64_t a = static_cast<uint64_t>(tri(side)), b = static_cast<uint64_t>(tri((side + 1) % 3));
+            sides.push_back(Side{(std::min(a, b) << 32) | std::max(a, b), static_cast<int>(f)});
+        }
+    }
+    std::sort(sides.begin(), sides.end(), [](const Side &l, const Side &r) { return l.key < r.key; });
+
+    const double limit = std::cos(angle_deg * Pi / 180.);
+    const double bias  = 0.3 + 3. * frame.extent / canvas.size;
+    for (size_t i = 0; i < sides.size();) {
+        size_t next = i + 1;
+        while (next < sides.size() && sides[next].key == sides[i].key)
+            ++next;
+        const bool sharp = next - i != 2 || normals[static_cast<size_t>(sides[i].face)].dot(normals[static_cast<size_t>(sides[i + 1].face)]) < limit;
+        if (sharp) {
+            const Vec3d &a = points[static_cast<size_t>(sides[i].key >> 32)], &b = points[static_cast<size_t>(sides[i].key & 0xffffffffu)];
+            canvas.line(frame.to_image(a), frame.to_image(b), frame.depth(a), frame.depth(b), bias, thickness);
+        }
+        i = next;
     }
 }
 
 } // namespace
+
+void picture_options_argument(const json &arguments, PictureOptions &options)
+{
+    if (has_argument(arguments, "shading")) {
+        const std::string shading = string_argument(arguments, "shading");
+        if (shading != "colours" && shading != "shape")
+            throw ToolError("Argument \"shading\" must be \"colours\" or \"shape\".");
+        options.colours = shading == "colours";
+    }
+    options.edges = bool_argument(arguments, "edges", false);
+    if (has_argument(arguments, "angle_deg")) {
+        options.edge_angle_deg = finite_number(arguments.at("angle_deg"), "Argument \"angle_deg\"");
+        if (options.edge_angle_deg <= 0. || options.edge_angle_deg > 180.)
+            throw ToolError("Argument \"angle_deg\" must be larger than 0 and at most 180.");
+    }
+}
 
 Vec3d slot_colour(int slot)
 {
@@ -212,7 +306,7 @@ Vec3d slot_colour(int slot)
 
 void add_view_properties(json &properties)
 {
-    properties["plate"]         = json{{"type", "integer"}, {"minimum", 1}, {"description", "Plate number, counted from 1."}};
+    properties["plate"]         = json{{"type", "integer"}, {"minimum", 1}, {"description", "Plate number, counted from 1. Default: the plate of frame, else the plate open in the window."}};
     properties["view"]          = json{{"type", "string"},
                                        {"enum", json::array({"iso", "iso_2", "iso_3", "iso_4", "top", "bottom", "front", "rear", "left", "right"})}};
     properties["azimuth_deg"]   = json{{"type", "number"}, {"description", "Direction around the vertical axis; replaces view."}};
@@ -223,9 +317,10 @@ void add_view_properties(json &properties)
     properties["frame"]         = json{{"type", "object"}, {"description", "The frame object view_render returned; replaces view, azimuth_deg, elevation_deg, focus and zoom."}};
 }
 
-json frame_json(const ViewFrame &frame)
+json frame_json(const ViewFrame &frame, size_t plate_idx)
 {
-    return json{{"azimuth_deg", round3(frame.azimuth)},
+    return json{{"plate", plate_idx + 1},
+                {"azimuth_deg", round3(frame.azimuth)},
                 {"elevation_deg", round3(frame.elevation)},
                 {"centre", json::array({round3(frame.centre.x()), round3(frame.centre.y()), round3(frame.centre.z())})},
                 {"extent_mm", round3(frame.extent)}};
@@ -234,7 +329,15 @@ json frame_json(const ViewFrame &frame)
 ViewFrame frame_argument(Plater &plater, const json &arguments, size_t &plate_idx)
 {
     PartPlateList &plates = plater.get_partplate_list();
-    PartPlate &    plate  = plate_argument(plates, arguments, plate_idx);
+    // The frame object carries its plate, so it can be passed back on its own.
+    json with_plate = arguments;
+    if (!has_argument(arguments, "plate")) {
+        if (has_argument(arguments, "frame") && arguments.at("frame").is_object() && arguments.at("frame").contains("plate"))
+            with_plate["plate"] = arguments.at("frame").at("plate");
+        else
+            with_plate["plate"] = std::max(0, plates.get_curr_plate_index()) + 1;
+    }
+    PartPlate &plate = plate_argument(plates, with_plate, plate_idx);
 
     ViewFrame frame;
     if (has_argument(arguments, "frame")) {
@@ -401,7 +504,7 @@ size_t instances_on_plate(Plater &plater, size_t plate_idx)
     return count;
 }
 
-std::string render_picture(Plater &plater, size_t plate_idx, const ViewFrame &frame, unsigned int size)
+std::string render_picture(Plater &plater, size_t plate_idx, const ViewFrame &frame, unsigned int size, const PictureOptions &options)
 {
     // Drawn at twice the size and averaged down, for smooth edges.
     const int factor = size <= 1024 ? 2 : 1;
@@ -421,18 +524,36 @@ std::string render_picture(Plater &plater, size_t plate_idx, const ViewFrame &fr
                         frame.depth(corners[3]), plate_colour);
     }
 
+    const Vec3d highlight_colour(0.10, 1.00, 0.25);
     for_each_part(plater, plate_idx, -1, [&](size_t, size_t, size_t, const ModelVolume &volume, const Transform3d &world) {
         const int base = std::max(1, volume.extruder_id());
-        if (volume.mmu_segmentation_facets.empty()) {
-            draw_mesh(canvas, frame, volume.mesh().its, world, slot_colour(base));
+        const PictureOverlay *overlay = nullptr;
+        for (const PictureOverlay &candidate : options.overlays)
+            if (candidate.volume == &volume)
+                overlay = &candidate;
+        if (overlay == nullptr && (!options.colours || volume.mmu_segmentation_facets.empty())) {
+            draw_mesh(canvas, frame, volume.mesh().its, world, options.colours ? slot_colour(base) : Vec3d(0.72, 0.72, 0.72));
             return;
         }
-        std::vector<indexed_triangle_set> per_state;
-        volume.mmu_segmentation_facets.get_facets(volume, per_state);
-        for (size_t state = 0; state < per_state.size(); ++state)
-            if (!per_state[state].indices.empty())
-                draw_mesh(canvas, frame, per_state[state], world, slot_colour(state == 0 ? base : static_cast<int>(state)));
+        std::vector<indexed_triangle_set>        stored;
+        const std::vector<indexed_triangle_set> *per_state = overlay != nullptr ? &overlay->per_state : &stored;
+        if (overlay == nullptr)
+            volume.mmu_segmentation_facets.get_facets(volume, stored);
+        for (size_t state = 0; state < per_state->size(); ++state) {
+            if ((*per_state)[state].indices.empty())
+                continue;
+            Vec3d colour(0.72, 0.72, 0.72);
+            if (overlay != nullptr && overlay->highlight == static_cast<int>(state))
+                colour = highlight_colour;
+            else if (options.colours)
+                colour = slot_colour(state == 0 ? base : static_cast<int>(state));
+            draw_mesh(canvas, frame, (*per_state)[state], world, colour);
+        }
     });
+    if (options.edges)
+        for_each_part(plater, plate_idx, -1, [&](size_t, size_t, size_t, const ModelVolume &volume, const Transform3d &world) {
+            draw_edges(canvas, frame, volume.mesh().its, world, options.edge_angle_deg, factor);
+        });
 
     std::vector<unsigned char> image(size_t(size) * size * 3);
     for (unsigned int y = 0; y < size; ++y)
