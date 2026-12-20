@@ -35,9 +35,19 @@ its section of the specification matches the code.
   `mcp/tests/live_check.ps1` and `mcp/tests/live_edit_check.ps1`: every call answered, and the
   sliced file showed the copy, the colours and the changed settings. `project_new`,
   `project_open` and `preset_select` were not called in that trial.
-- Colour painting and `filament_remove`: six more tools are written, for painting by shape
-  and by a polygon or a point on a picture. They pass a syntax check against the application
-  headers; **not yet built and not yet tried against the running window.**
+- Colour painting and `filament_remove`: built on Windows x64 and tried against the running
+  window with `mcp/tests/live_paint_check.ps1` and by an assistant connected to the server,
+  which coloured a figure with four filaments. Painting lands where the picture says. That
+  trial asked for closer pictures, a fill that stops at edges, a brush stroke, a depth limit
+  and a way to ask what a point of a picture shows.
+- Answer to that trial: `view_render` is now drawn by the server with a free direction, focus
+  on one object and zoom, and returns a frame object the other tools accept; `paint_view_fill`
+  stops at edges, at a radius and at a change of colour; `paint_view_stroke`, `view_pick` and
+  `paint_replace` are new; painting on a picture takes `depth_mm` and can return the picture
+  after the change. Syntax checked against the application headers; **not yet built and not
+  yet tried against the running window.**
+- Known gap: undo right after `filament_remove` brings back painting that refers to the
+  removed slot.
 - Known gap: importing a 3MF that does not come from Bambu Studio opens the colour
   simplification dialog of the window, and the tool waits for it.
 - Still to do in stages 1 to 5: `preset_save`, `filament_remap`, and a Preferences entry for

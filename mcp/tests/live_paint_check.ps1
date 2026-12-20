@@ -179,7 +179,7 @@ Save-Picture '3-facing' 'iso'
 Save-Picture '3-facing' 'top'
 
 # 4. Fill from the centre of the iso picture in green
-$fill = Invoke-Tool 'paint_view_fill' 'paint_view_fill' @{ object = $object; filament = $greenSlot; plate = 1; view = 'iso'; point = @(0.5, 0.5); angle_deg = 20 }
+$fill = Invoke-Tool 'paint_view_fill' 'paint_view_fill' @{ object = $object; filament = $greenSlot; plate = 1; view = 'iso'; point = @(0.5, 0.5); angle_deg = 20; max_radius_mm = 15 }
 if ($fill) { Note ("changed: {0}" -f $fill.changed) }
 Save-Picture '4-fill' 'iso'
 

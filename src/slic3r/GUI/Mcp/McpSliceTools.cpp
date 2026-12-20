@@ -40,9 +40,9 @@ namespace {
 
 namespace fs = boost::filesystem;
 
-const unsigned int ImageSizeDefault = 512;
+const unsigned int ImageSizeDefault = 768;
 const unsigned int ImageSizeLowest  = 64;
-const unsigned int ImageSizeHighest = 1024;
+const unsigned int ImageSizeHighest = 2048;
 const size_t       FileListHighest  = 500;
 const int          FileListDepth    = 3;
 
@@ -257,14 +257,9 @@ json export_sliced_3mf(const json &arguments)
 
 json view_render(const json &arguments)
 {
-    Plater &       plater = require_plater();
-    PartPlateList &plates = plater.get_partplate_list();
-    require_idle(plater);
-    size_t index = 0;
-    plate_argument(plates, arguments, index);
-
-    std::string                 view;
-    const Camera::ViewAngleType angle = view_argument(arguments, view);
+    Plater &        plater    = require_plater();
+    size_t          index     = 0;
+    const ViewFrame frame     = frame_argument(plater, arguments, index);
 
     unsigned int size = ImageSizeDefault;
     if (has_argument(arguments, "size")) {
@@ -276,41 +271,20 @@ json view_render(const json &arguments)
         size = static_cast<unsigned int>(value.get<long long>());
     }
 
-    GLCanvas3D *canvas = plater.get_view3D_canvas3D();
-    if (canvas == nullptr)
-        throw ToolError("The 3D view is not available.");
-    if (!canvas->make_current_for_postinit())
-        throw ToolError("The 3D view is not ready yet.");
-
-    // sizes, printable_only, parts_only, show_bed, transparent_background, plate_id
-    ThumbnailsParams params  = {{}, false, true, true, false, static_cast<int>(index)};
-    params.background_color  = Vec4f(0.93f, 0.93f, 0.93f, 1.0f);
-
-    ThumbnailData image;
-    canvas->render_thumbnail(image, size, size, params, Camera::EType::Ortho, angle);
-    if (!image.is_valid())
-        throw ToolError("The view could not be rendered.");
-
-    size_t png_size = 0;
-    void * png_data = tdefl_write_image_to_png_file_in_memory_ex(static_cast<const void *>(image.pixels.data()), static_cast<int>(image.width),
-                                                                 static_cast<int>(image.height), 4, &png_size, MZ_DEFAULT_COMPRESSION, 1);
-    if (png_data == nullptr || png_size == 0) {
-        if (png_data != nullptr)
-            mz_free(png_data);
-        throw ToolError("The image could not be encoded.");
-    }
-    std::string encoded;
-    encoded.resize(boost::beast::detail::base64::encoded_size(png_size));
-    encoded.resize(boost::beast::detail::base64::encode(static_cast<void *>(&encoded[0]), static_cast<const void *>(png_data), png_size));
-    mz_free(png_data);
+    const size_t instances = instances_on_plate(plater, index);
 
     json result;
-    result["plate"]  = index + 1;
-    result["view"]   = view;
-    result["width"]  = image.width;
-    result["height"] = image.height;
+    result["plate"]        = index + 1;
+    result["frame"]        = frame_json(frame);
+    result["width"]        = size;
+    result["height"]       = size;
+    result["mm_per_pixel"] = round3(frame.extent / size);
+    result["instances"]    = instances;
+    if (instances == 0)
+        result["note"] = "No object stands on this plate, so the picture shows the empty plate. See project_info for where the objects are; "
+                         "object_transform with plate moves one onto a plate.";
     // Moved by the protocol layer into an image content block.
-    result["_image"] = json{{"data", std::move(encoded)}, {"mimeType", "image/png"}};
+    result["_image"] = json{{"data", render_picture(plater, index, frame, size)}, {"mimeType", "image/png"}};
     return result;
 }
 
@@ -421,18 +395,19 @@ void register_slice_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
                     json::array({"path"})),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return export_sliced_3mf(arguments); }); }});
 
-    registry.add(Tool{
-        "view_render",
-        std::string("Renders a picture of one plate with its objects and returns it as a PNG image, so the layout and the "
-                    "colours, painted ones included, can be checked by looking. The picture is framed on the objects of the "
-                    "plate, seen without perspective. Views: ") + ViewNames + ". The iso views look down from the four corners. "
-                    "Size is the width and height in pixels, 64 to 1024, default 512. paint_view_polygon and paint_view_fill "
-                    "take positions on this picture.",
-        make_schema(json{{"plate", plate_property},
-                         {"view", json{{"type", "string"}, {"enum", json::array({"iso", "iso_2", "iso_3", "iso_4", "top", "bottom", "front", "rear", "left", "right"})}}},
-                         {"size", json{{"type", "integer"}, {"minimum", ImageSizeLowest}, {"maximum", ImageSizeHighest}}}},
-                    json::array({"plate"})),
-        [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return view_render(arguments); }); }});
+    {
+        json properties = json{{"size", json{{"type", "integer"}, {"minimum", ImageSizeLowest}, {"maximum", ImageSizeHighest}}}};
+        add_view_properties(properties);
+        registry.add(Tool{
+            "view_render",
+            std::string("Draws a picture of one plate with its objects and returns it as a PNG image, so the layout and the colours, "
+                        "painted ones included, can be checked by looking. ") + ViewHelp +
+                " Size is the width and height in pixels, 64 to 2048, default 768. The answer holds a frame object: pass it to "
+                "view_pick and to the paint_view tools to work on exactly this picture. Use focus and zoom to look closely "
+                "before painting details. Read-only.",
+            make_schema(std::move(properties), json::array({"plate"})),
+            [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return view_render(arguments); }); }});
+    }
 }
 
 } // namespace Mcp

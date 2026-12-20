@@ -153,7 +153,8 @@ void Service::start()
                         "Objects, parts, instances, plates and filament slots are counted from 1. Files can be read and written "
                         "only inside the folders file_list returns. Slicing, arranging and orienting run in the background: wait "
                         "with slice_status or app_status. Tools that change the project can be undone with undo. To colour an object, add "
-                        "filament slots, look at it with view_render, paint with the paint tools and look again.";
+                        "filament slots, look at it with view_render (use focus and zoom for details), pass the frame object it returns to "
+                        "the paint_view tools, and look again.";
     impl->protocol    = std::make_unique<Protocol>(impl->registry, std::move(info), log_line);
     impl->server      = std::make_unique<Server>(*impl->protocol, log_line);
 

@@ -1,46 +1,93 @@
 #ifndef slic3r_GUI_Mcp_McpView_hpp_
 #define slic3r_GUI_Mcp_McpView_hpp_
 
-// The camera of the pictures view_render returns, rebuilt outside the renderer
-// so that a position in such a picture can be mapped back onto the models.
+// Pictures of a plate drawn by the server itself, without the graphics card:
+// the same camera serves the picture and the tools that take positions on it,
+// so the two cannot drift apart.
 
+#include <limits>
 #include <string>
+#include <vector>
 
 #include "McpToolHelpers.hpp"
 
 #include "libslic3r/Point.hpp"
-#include "slic3r/GUI/Camera.hpp"
 
 namespace Slic3r {
 namespace GUI {
 
-class GLCanvas3D;
-class PartPlateList;
+class Plater;
 
 namespace Mcp {
 
+// A camera without perspective looking at a square of the scene.
 struct ViewFrame
 {
-    Transform3d view{Transform3d::Identity()};
-    Transform3d projection{Transform3d::Identity()};
+    Vec3d  centre{Vec3d::Zero()};        // world point shown at the middle of the picture
+    Vec3d  right{Vec3d::UnitX()};        // world direction of the picture x axis
+    Vec3d  up{Vec3d::UnitZ()};           // world direction towards the top of the picture
+    Vec3d  to_camera{-Vec3d::UnitY()};   // world direction from the scene to the camera
+    double extent{100.};                 // width and height of the picture in mm
+    double azimuth{0.};
+    double elevation{0.};
 
     // Position in the picture as fractions: x from the left edge, y from the top edge.
-    Vec2d to_image(const Vec3d &world) const;
-    // Distance from the camera along the viewing direction, in mm. Larger is farther.
-    double depth(const Vec3d &world) const;
-    // Width and height of the picture in mm.
-    double extent_mm() const;
+    Vec2d to_image(const Vec3d &world) const
+    {
+        const Vec3d local = world - centre;
+        return Vec2d(0.5 + local.dot(right) / extent, 0.5 - local.dot(up) / extent);
+    }
+    // Distance along the viewing direction in mm. Larger is farther from the camera.
+    double depth(const Vec3d &world) const { return -(world - centre).dot(to_camera); }
+    Vec3d  to_world(const Vec2d &image, double depth_mm) const
+    {
+        return centre + right * ((image.x() - 0.5) * extent) - up * ((image.y() - 0.5) * extent) - to_camera * depth_mm;
+    }
 };
 
-// The names view_render accepts.
-extern const char *const ViewNames;
+// Schema properties that describe a picture; shared by view_render and the tools that work on a picture.
+void add_view_properties(json &properties);
+extern const char *const ViewHelp;
 
-// Reads the optional "view" argument; the default is "iso".
-Camera::ViewAngleType view_argument(const json &arguments, std::string &name);
+// Reads the plate and the frame from the arguments: either "frame" as returned by
+// view_render, or "view" / "azimuth_deg" / "elevation_deg" / "focus" / "zoom".
+ViewFrame frame_argument(Plater &plater, const json &arguments, size_t &plate_idx);
+json      frame_json(const ViewFrame &frame);
 
-// The same camera GLCanvas3D uses for the thumbnail of a plate. Needs the OpenGL
-// context of the canvas to be current.
-ViewFrame view_frame(GLCanvas3D &canvas, PartPlateList &plates, size_t plate_idx, Camera::ViewAngleType angle);
+// Nearest surface per cell of a picture, with the model part and the triangle it belongs to.
+struct GridOwner
+{
+    size_t      object_idx;
+    size_t      instance_idx;
+    size_t      volume_idx;
+    Transform3d world;
+};
+
+struct DepthGrid
+{
+    int                    size;
+    std::vector<float>     depth;
+    std::vector<int>       owner;
+    std::vector<int>       facet;
+    std::vector<GridOwner> owners;
+
+    explicit DepthGrid(int cells);
+    size_t cell_of(const Vec2d &image) const;
+    bool   inside(const Vec2d &image) const { return image.x() >= 0. && image.x() < 1. && image.y() >= 0. && image.y() < 1.; }
+    int    owner_of(size_t object_idx, size_t instance_idx, size_t volume_idx) const;
+};
+
+// Draws the model parts standing on the plate into the grid.
+void fill_depth_grid(DepthGrid &grid, Plater &plater, size_t plate_idx, const ViewFrame &frame);
+
+// Number of object instances standing on the plate.
+size_t instances_on_plate(Plater &plater, size_t plate_idx);
+
+// The picture of the frame as a PNG, base64 encoded, with painted colours.
+std::string render_picture(Plater &plater, size_t plate_idx, const ViewFrame &frame, unsigned int size);
+
+// Colour of a filament slot (counted from 1) as red, green, blue from 0 to 1.
+Vec3d slot_colour(int slot);
 
 } // namespace Mcp
 } // namespace GUI

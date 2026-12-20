@@ -169,11 +169,20 @@ json model_import(const json &arguments)
         throw ToolError("Nothing was imported. The file may hold no geometry, or the import was cancelled in the window.");
 
     json objects = json::array();
-    for (size_t index : added)
-        objects.push_back(object_brief(plater, index));
+    bool outside = false;
+    for (size_t index : added) {
+        json       item     = object_brief(plater, index);
+        const int  home     = plates.find_instance_belongs(static_cast<int>(index), 0);
+        item["plate"]       = home >= 0 ? json(home + 1) : json(nullptr);
+        outside            |= home < 0;
+        objects.push_back(std::move(item));
+    }
     return json{{"plate", plates.get_curr_plate_index() + 1},
                 {"objects", std::move(objects)},
-                {"note", "New objects are placed at the centre of the plate and may overlap others: call plate_arrange, then project_info."}};
+                {"note", outside ? "At least one new object does not stand fully on a plate (plate is null). Move it with object_transform and its plate "
+                                   "argument, or call plate_arrange and wait with app_status, then check with project_info."
+                                 : "New objects are placed at the centre of the plate and may overlap others: call plate_arrange, wait with app_status, "
+                                   "then check with project_info."}};
 }
 
 json object_transform(const json &arguments)

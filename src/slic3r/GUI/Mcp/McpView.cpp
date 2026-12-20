@@ -1,131 +1,463 @@
 #include "slic3r/GUI/I18N.hpp"
 
 #include "McpView.hpp"
+#include "McpAppHelpers.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+
+#include <boost/beast/core/detail/base64.hpp>
+
+#include "miniz.h"
 
 #include "libslic3r/BoundingBox.hpp"
-#include "libslic3r/BuildVolume.hpp"
-#include "slic3r/GUI/3DScene.hpp"
-#include "slic3r/GUI/GLCanvas3D.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/PartPlate.hpp"
+#include "slic3r/GUI/Plater.hpp"
 
 namespace Slic3r {
 namespace GUI {
 namespace Mcp {
 
-const char *const ViewNames = "iso, iso_2, iso_3, iso_4, top, bottom, front, rear, left, right";
+const char *const ViewHelp =
+    "The picture is drawn without perspective. Choose the direction with view (front, rear, left, right, top, bottom, iso, iso_2, "
+    "iso_3, iso_4; default iso) or with azimuth_deg and elevation_deg: azimuth 0 looks at the front, 90 at the right side, 180 at "
+    "the rear, 270 at the left side; elevation 0 is level, 90 looks straight down, negative looks from below. The picture is "
+    "framed on the objects of the plate, or on one object with focus. zoom [x0, y0, x1, y1] enlarges a rectangle of that picture, "
+    "given as fractions from its top left corner. Positions on a picture are fractions too: [0, 0] is the top left corner, "
+    "[1, 1] the bottom right corner.";
 
-Vec2d ViewFrame::to_image(const Vec3d &world) const
+namespace {
+
+constexpr double FrameMargin  = 1.08;
+constexpr double ExtentLowest = 0.5;
+constexpr double Pi           = 3.14159265358979323846;
+
+struct NamedView
 {
-    const Vec3d ndc = projection * (view * world);
-    return Vec2d(0.5 * ndc.x() + 0.5, 0.5 - 0.5 * ndc.y());
+    const char *name;
+    double      azimuth;
+    double      elevation;
+};
+
+const NamedView NamedViews[] = {{"front", 0., 0.},   {"right", 90., 0.},  {"rear", 180., 0.},  {"left", 270., 0.}, {"top", 0., 90.},
+                                {"bottom", 0., -90.}, {"iso", 35., 30.},   {"iso_2", 125., 30.}, {"iso_3", 215., 30.}, {"iso_4", 305., 30.}};
+
+void set_direction(ViewFrame &frame, double azimuth, double elevation)
+{
+    const double a  = azimuth * Pi / 180.;
+    const double e  = elevation * Pi / 180.;
+    frame.azimuth   = azimuth;
+    frame.elevation = elevation;
+    frame.right     = Vec3d(std::cos(a), std::sin(a), 0.);
+    frame.to_camera = Vec3d(std::cos(e) * std::sin(a), -std::cos(e) * std::cos(a), std::sin(e));
+    frame.up        = frame.to_camera.cross(frame.right).normalized();
 }
 
-double ViewFrame::depth(const Vec3d &world) const
+double finite_number(const json &value, const char *what)
 {
-    return -(view * world).z();
+    if (!value.is_number())
+        throw ToolError(std::string(what) + " must be a number.");
+    const double number = value.get<double>();
+    if (!std::isfinite(number))
+        throw ToolError(std::string(what) + " must be a finite number.");
+    return number;
 }
 
-double ViewFrame::extent_mm() const
+bool on_plate(PartPlateList &plates, size_t object_idx, size_t instance_idx, size_t plate_idx)
 {
-    const double scale = projection.matrix()(0, 0);
-    return scale > 0. ? 2. / scale : 0.;
-}
-
-Camera::ViewAngleType view_argument(const json &arguments, std::string &name)
-{
-    name = "iso";
-    if (has_argument(arguments, "view"))
-        name = string_argument(arguments, "view");
-    if (name == "iso")
-        return Camera::ViewAngleType::Iso_3;
-    if (name == "iso_2")
-        return Camera::ViewAngleType::Iso;
-    if (name == "iso_3")
-        return Camera::ViewAngleType::Iso_1;
-    if (name == "iso_4")
-        return Camera::ViewAngleType::Iso_2;
-    if (name == "top")
-        return Camera::ViewAngleType::Top_Plate;
-    if (name == "bottom")
-        return Camera::ViewAngleType::Bottom;
-    if (name == "front")
-        return Camera::ViewAngleType::Front;
-    if (name == "rear")
-        return Camera::ViewAngleType::Rear;
-    if (name == "left")
-        return Camera::ViewAngleType::Left;
-    if (name == "right")
-        return Camera::ViewAngleType::Right;
-    throw ToolError(std::string("Argument \"view\" must be one of: ") + ViewNames + ".");
-}
-
-// Keep in step with GLCanvas3D::_render_thumbnail_internal: the pictures of
-// view_render come from there, with use_plate_box and parts_only set.
-ViewFrame view_frame(GLCanvas3D &canvas, PartPlateList &plates, size_t plate_idx, Camera::ViewAngleType angle)
-{
+    const int home = plates.find_instance_belongs(static_cast<int>(object_idx), static_cast<int>(instance_idx));
+    if (home >= 0)
+        return home == static_cast<int>(plate_idx);
+    // Partly outside every plate: show it with the plate it overlaps.
     PartPlate *plate = plates.get_plate(static_cast<int>(plate_idx));
-    if (plate == nullptr)
-        throw ToolError("The plate is not available.");
-    const BoundingBoxf3 plate_box = plate->get_build_volume();
+    return plate != nullptr && plate->intersect_instance(static_cast<int>(object_idx), static_cast<int>(instance_idx));
+}
 
-    BoundingBoxf3 limit = plate_box;
-    limit.min(2)        = -1e10;
-
-    BoundingBoxf3 volumes_box;
-    volumes_box.min.z() = 0;
-    volumes_box.max.z() = 0;
-    for (const GLVolume *volume : canvas.get_volumes().volumes) {
-        if (volume == nullptr || volume->is_modifier || volume->is_wipe_tower || volume->composite_id.volume_id < 0)
+// Calls back with every model part standing on the plate.
+template<class Visitor> void for_each_part(Plater &plater, size_t plate_idx, int only_object, Visitor visit)
+{
+    const Model &  model  = plater.model();
+    PartPlateList &plates = plater.get_partplate_list();
+    for (size_t object_idx = 0; object_idx < model.objects.size(); ++object_idx) {
+        const ModelObject *object = model.objects[object_idx];
+        if (object == nullptr || (only_object >= 0 && static_cast<size_t>(only_object) != object_idx))
             continue;
-        bool inside = volume->partly_inside;
-        if (!inside && volume->printable) {
-            const BoundingBoxf3 &hull_box = volume->transformed_convex_hull_bounding_box();
-            inside                        = limit.contains(hull_box) && hull_box.max(2) > 0;
+        for (size_t instance_idx = 0; instance_idx < object->instances.size(); ++instance_idx) {
+            const ModelInstance *instance = object->instances[instance_idx];
+            if (instance == nullptr)
+                continue;
+            if (only_object < 0 && !on_plate(plates, object_idx, instance_idx, plate_idx))
+                continue;
+            for (size_t volume_idx = 0; volume_idx < object->volumes.size(); ++volume_idx) {
+                const ModelVolume *volume = object->volumes[volume_idx];
+                if (volume == nullptr || !volume->is_model_part())
+                    continue;
+                visit(object_idx, instance_idx, volume_idx, *volume, Transform3d(instance->get_matrix() * volume->get_matrix()));
+            }
         }
-        if (inside)
-            volumes_box.merge(volume->transformed_bounding_box());
     }
-    volumes_box.min.z() = -Slic3r::BuildVolume::SceneEpsilon;
-    const double width  = volumes_box.max.x() - volumes_box.min.x();
-    const double depth  = volumes_box.max.y() - volumes_box.min.y();
-    const double height = volumes_box.max.z() - volumes_box.min.z();
-    volumes_box.max.x() = volumes_box.max.x() + width * 0.1f;
-    volumes_box.min.x() = volumes_box.min.x() - width * 0.1f;
-    volumes_box.max.y() = volumes_box.max.y() + depth * 0.1f;
-    volumes_box.min.y() = volumes_box.min.y() - depth * 0.1f;
-    volumes_box.max.z() = volumes_box.max.z() + height * 0.2f;
-    volumes_box.min.z() = volumes_box.min.z() - height * 0.2f;
+}
 
-    // The frame does not depend on the size of the picture, as long as it is square.
-    const unsigned int size = 512;
+double cross2(const Vec2d &a, const Vec2d &b, const Vec2d &c)
+{
+    return (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x());
+}
 
-    Camera camera;
-    camera.set_type(Camera::EType::Ortho);
-    camera.set_scene_box(plate_box);
-    camera.apply_viewport(0, 0, size, size);
-
-    if (angle == Camera::ViewAngleType::Top_Plate) {
-        const float  center_x   = (plate_box.max(0) + plate_box.min(0)) / 2;
-        const float  center_y   = (plate_box.max(1) + plate_box.min(1)) / 2;
-        const float  distance_z = plate_box.max(2) - plate_box.min(2);
-        const Vec3d  center(center_x, center_y, 0.f);
-        const double scale_x = static_cast<double>(size) / (plate_box.max(0) - plate_box.min(0));
-        const double scale_y = static_cast<double>(size) / (plate_box.max(1) - plate_box.min(1));
-        camera.look_at(center + distance_z * Vec3d::UnitZ(), center, Vec3d::UnitY());
-        camera.set_zoom(scale_x <= scale_y ? scale_x : scale_y);
-    } else {
-        camera.select_view(angle);
-        camera.zoom_to_box(volumes_box);
+Vec3d parse_colour(const std::string &text)
+{
+    if (text.size() >= 7 && text[0] == '#') {
+        char *      end   = nullptr;
+        const long  value = std::strtol(text.substr(1, 6).c_str(), &end, 16);
+        if (end != nullptr && *end == '\0')
+            return Vec3d(((value >> 16) & 0xff) / 255., ((value >> 8) & 0xff) / 255., (value & 0xff) / 255.);
     }
-    camera.apply_projection(plate_box);
+    return Vec3d(0.7, 0.7, 0.7);
+}
+
+// A picture being drawn: colour and depth per pixel.
+struct Canvas
+{
+    int                        size;
+    std::vector<float>         depth;
+    std::vector<unsigned char> pixels;
+
+    explicit Canvas(int cells) : size(cells), depth(size_t(cells) * cells, std::numeric_limits<float>::max()), pixels(size_t(cells) * cells * 3, 0) {}
+
+    void clear(const Vec3d &colour)
+    {
+        for (size_t i = 0; i < pixels.size(); i += 3) {
+            pixels[i]     = static_cast<unsigned char>(colour.x() * 255.);
+            pixels[i + 1] = static_cast<unsigned char>(colour.y() * 255.);
+            pixels[i + 2] = static_cast<unsigned char>(colour.z() * 255.);
+        }
+    }
+
+    void put(int x, int y, float value, const unsigned char *colour)
+    {
+        if (x < 0 || y < 0 || x >= size || y >= size)
+            return;
+        const size_t cell = size_t(y) * size + x;
+        if (value < depth[cell]) {
+            depth[cell]         = value;
+            pixels[cell * 3]     = colour[0];
+            pixels[cell * 3 + 1] = colour[1];
+            pixels[cell * 3 + 2] = colour[2];
+        }
+    }
+
+    void triangle(const Vec2d &a, const Vec2d &b, const Vec2d &c, double da, double db, double dc, const Vec3d &colour)
+    {
+        const unsigned char rgb[3] = {static_cast<unsigned char>(std::min(1., std::max(0., colour.x())) * 255.),
+                                      static_cast<unsigned char>(std::min(1., std::max(0., colour.y())) * 255.),
+                                      static_cast<unsigned char>(std::min(1., std::max(0., colour.z())) * 255.)};
+        const Vec2d ga = a * double(size), gb = b * double(size), gc = c * double(size);
+        const Vec2d centre = (ga + gb + gc) / 3.;
+        put(static_cast<int>(std::floor(centre.x())), static_cast<int>(std::floor(centre.y())), static_cast<float>((da + db + dc) / 3.), rgb);
+
+        const double area = cross2(ga, gb, gc);
+        if (std::abs(area) < 1e-12)
+            return;
+        const int x0 = std::max(0, static_cast<int>(std::floor(std::min({ga.x(), gb.x(), gc.x()}))));
+        const int x1 = std::min(size - 1, static_cast<int>(std::ceil(std::max({ga.x(), gb.x(), gc.x()}))));
+        const int y0 = std::max(0, static_cast<int>(std::floor(std::min({ga.y(), gb.y(), gc.y()}))));
+        const int y1 = std::min(size - 1, static_cast<int>(std::ceil(std::max({ga.y(), gb.y(), gc.y()}))));
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x) {
+                const Vec2d  p(x + 0.5, y + 0.5);
+                const double wa = cross2(gb, gc, p) / area, wb = cross2(gc, ga, p) / area, wc = cross2(ga, gb, p) / area;
+                if (wa < 0. || wb < 0. || wc < 0.)
+                    continue;
+                put(x, y, static_cast<float>(wa * da + wb * db + wc * dc), rgb);
+            }
+    }
+};
+
+void draw_mesh(Canvas &canvas, const ViewFrame &frame, const indexed_triangle_set &its, const Transform3d &world, const Vec3d &colour)
+{
+    // Light from the upper left of the camera, with enough ambient light to keep shadows readable.
+    const Vec3d light = (frame.to_camera + 0.35 * frame.up - 0.25 * frame.right).normalized();
+    std::vector<Vec3d> points(its.vertices.size());
+    for (size_t i = 0; i < its.vertices.size(); ++i)
+        points[i] = world * its.vertices[i].cast<double>();
+    for (const auto &tri : its.indices) {
+        const Vec3d &a = points[tri(0)], &b = points[tri(1)], &c = points[tri(2)];
+        Vec3d        normal = (b - a).cross(c - a);
+        const double length = normal.norm();
+        if (length < 1e-12)
+            continue;
+        normal /= length;
+        const double shade = 0.38 + 0.62 * std::abs(normal.dot(light));
+        canvas.triangle(frame.to_image(a), frame.to_image(b), frame.to_image(c), frame.depth(a), frame.depth(b), frame.depth(c), colour * shade);
+    }
+}
+
+} // namespace
+
+Vec3d slot_colour(int slot)
+{
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    if (bundle != nullptr && slot >= 1) {
+        const auto *colours = bundle->project_config.option<ConfigOptionStrings>("filament_colour");
+        if (colours != nullptr && static_cast<size_t>(slot) <= colours->values.size())
+            return parse_colour(colours->values[static_cast<size_t>(slot) - 1]);
+    }
+    return Vec3d(0.7, 0.7, 0.7);
+}
+
+void add_view_properties(json &properties)
+{
+    properties["plate"]         = json{{"type", "integer"}, {"minimum", 1}, {"description", "Plate number, counted from 1."}};
+    properties["view"]          = json{{"type", "string"},
+                                       {"enum", json::array({"iso", "iso_2", "iso_3", "iso_4", "top", "bottom", "front", "rear", "left", "right"})}};
+    properties["azimuth_deg"]   = json{{"type", "number"}, {"description", "Direction around the vertical axis; replaces view."}};
+    properties["elevation_deg"] = json{{"type", "number"}, {"minimum", -90}, {"maximum", 90}, {"description", "Height of the camera; replaces view."}};
+    properties["focus"]         = json{{"type", "integer"}, {"minimum", 1}, {"description", "Object number to frame the picture on. Default: all objects of the plate."}};
+    properties["zoom"]          = json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"minItems", 4}, {"maxItems", 4},
+                                       {"description", "Rectangle [x0, y0, x1, y1] of the picture to enlarge, as fractions."}};
+    properties["frame"]         = json{{"type", "object"}, {"description", "The frame object view_render returned; replaces view, azimuth_deg, elevation_deg, focus and zoom."}};
+}
+
+json frame_json(const ViewFrame &frame)
+{
+    return json{{"azimuth_deg", round3(frame.azimuth)},
+                {"elevation_deg", round3(frame.elevation)},
+                {"centre", json::array({round3(frame.centre.x()), round3(frame.centre.y()), round3(frame.centre.z())})},
+                {"extent_mm", round3(frame.extent)}};
+}
+
+ViewFrame frame_argument(Plater &plater, const json &arguments, size_t &plate_idx)
+{
+    PartPlateList &plates = plater.get_partplate_list();
+    PartPlate &    plate  = plate_argument(plates, arguments, plate_idx);
 
     ViewFrame frame;
-    frame.view       = camera.get_view_matrix();
-    frame.projection = camera.get_projection_matrix();
+    if (has_argument(arguments, "frame")) {
+        const json &given = arguments.at("frame");
+        if (!given.is_object() || !given.contains("azimuth_deg") || !given.contains("elevation_deg") || !given.contains("centre") ||
+            !given.contains("extent_mm") || !given.at("centre").is_array() || given.at("centre").size() != 3)
+            throw ToolError("Argument \"frame\" must be the frame object view_render returned.");
+        set_direction(frame, finite_number(given.at("azimuth_deg"), "frame.azimuth_deg"), finite_number(given.at("elevation_deg"), "frame.elevation_deg"));
+        frame.centre = Vec3d(finite_number(given.at("centre")[0], "frame.centre"), finite_number(given.at("centre")[1], "frame.centre"),
+                             finite_number(given.at("centre")[2], "frame.centre"));
+        frame.extent = finite_number(given.at("extent_mm"), "frame.extent_mm");
+        if (frame.extent < ExtentLowest || frame.extent > 100000.)
+            throw ToolError("Argument \"frame\" has an extent_mm out of range.");
+        return frame;
+    }
 
-    // The viewport was changed on the context of the canvas: have it drawn again.
-    canvas.set_as_dirty();
+    double azimuth = 35., elevation = 30.;
+    if (has_argument(arguments, "view")) {
+        const std::string name  = string_argument(arguments, "view");
+        bool              found = false;
+        for (const NamedView &view : NamedViews)
+            if (name == view.name) {
+                azimuth   = view.azimuth;
+                elevation = view.elevation;
+                found     = true;
+            }
+        if (!found)
+            throw ToolError("Argument \"view\" must be one of: front, rear, left, right, top, bottom, iso, iso_2, iso_3, iso_4.");
+    }
+    if (has_argument(arguments, "azimuth_deg"))
+        azimuth = finite_number(arguments.at("azimuth_deg"), "Argument \"azimuth_deg\"");
+    if (has_argument(arguments, "elevation_deg")) {
+        elevation = finite_number(arguments.at("elevation_deg"), "Argument \"elevation_deg\"");
+        if (elevation < -90. || elevation > 90.)
+            throw ToolError("Argument \"elevation_deg\" must be between -90 and 90.");
+    }
+    set_direction(frame, azimuth, elevation);
+
+    int focus = -1;
+    if (has_argument(arguments, "focus"))
+        focus = static_cast<int>(index_argument(arguments, "focus", plater.model().objects.size(), "object"));
+
+    // Fit the frame around what is shown.
+    Vec2d lowest(std::numeric_limits<double>::max(), std::numeric_limits<double>::max());
+    Vec2d highest(-std::numeric_limits<double>::max(), -std::numeric_limits<double>::max());
+    bool  any = false;
+    for_each_part(plater, plate_idx, focus, [&](size_t, size_t, size_t, const ModelVolume &volume, const Transform3d &world) {
+        for (const Vec3f &vertex : volume.mesh().its.vertices) {
+            const Vec3d point = world * vertex.cast<double>();
+            const Vec2d flat(point.dot(frame.right), point.dot(frame.up));
+            lowest  = lowest.cwiseMin(flat);
+            highest = highest.cwiseMax(flat);
+            any     = true;
+        }
+    });
+    if (!any) {
+        const BoundingBoxf3 box = plate.get_build_volume();
+        for (int corner = 0; corner < 4; ++corner) {
+            const Vec3d point((corner & 1) ? box.max.x() : box.min.x(), (corner & 2) ? box.max.y() : box.min.y(), 0.);
+            const Vec2d flat(point.dot(frame.right), point.dot(frame.up));
+            lowest  = lowest.cwiseMin(flat);
+            highest = highest.cwiseMax(flat);
+        }
+    }
+    const Vec2d middle = (lowest + highest) / 2.;
+    frame.centre       = frame.right * middle.x() + frame.up * middle.y();
+    frame.extent       = std::max(ExtentLowest, std::max(highest.x() - lowest.x(), highest.y() - lowest.y()) * FrameMargin);
+
+    if (has_argument(arguments, "zoom")) {
+        const json &zoom = arguments.at("zoom");
+        if (!zoom.is_array() || zoom.size() != 4)
+            throw ToolError("Argument \"zoom\" must be [x0, y0, x1, y1], fractions of the picture.");
+        const double x0 = finite_number(zoom[0], "Argument \"zoom\""), y0 = finite_number(zoom[1], "Argument \"zoom\"");
+        const double x1 = finite_number(zoom[2], "Argument \"zoom\""), y1 = finite_number(zoom[3], "Argument \"zoom\"");
+        if (x0 < 0. || y0 < 0. || x1 > 1. || y1 > 1. || x1 <= x0 || y1 <= y0)
+            throw ToolError("Argument \"zoom\" must be a rectangle inside the picture: 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1.");
+        const Vec2d middle_image((x0 + x1) / 2., (y0 + y1) / 2.);
+        const Vec3d centre = frame.to_world(middle_image, 0.);
+        frame.extent       = std::max(ExtentLowest, std::max(x1 - x0, y1 - y0) * frame.extent);
+        frame.centre       = centre;
+    }
     return frame;
+}
+
+DepthGrid::DepthGrid(int cells)
+    : size(cells), depth(size_t(cells) * cells, std::numeric_limits<float>::max()), owner(size_t(cells) * cells, -1), facet(size_t(cells) * cells, -1)
+{}
+
+size_t DepthGrid::cell_of(const Vec2d &image) const
+{
+    const int x = std::min(size - 1, std::max(0, static_cast<int>(std::floor(image.x() * size))));
+    const int y = std::min(size - 1, std::max(0, static_cast<int>(std::floor(image.y() * size))));
+    return size_t(y) * size + x;
+}
+
+int DepthGrid::owner_of(size_t object_idx, size_t instance_idx, size_t volume_idx) const
+{
+    for (size_t i = 0; i < owners.size(); ++i)
+        if (owners[i].object_idx == object_idx && owners[i].instance_idx == instance_idx && owners[i].volume_idx == volume_idx)
+            return static_cast<int>(i);
+    return -1;
+}
+
+void fill_depth_grid(DepthGrid &grid, Plater &plater, size_t plate_idx, const ViewFrame &frame)
+{
+    const int size = grid.size;
+    auto      put  = [&grid, size](int x, int y, float value, int owner_id, int facet_id) {
+        if (x < 0 || y < 0 || x >= size || y >= size)
+            return;
+        const size_t cell = size_t(y) * size + x;
+        if (value < grid.depth[cell]) {
+            grid.depth[cell] = value;
+            grid.owner[cell] = owner_id;
+            grid.facet[cell] = facet_id;
+        }
+    };
+
+    for_each_part(plater, plate_idx, -1, [&](size_t object_idx, size_t instance_idx, size_t volume_idx, const ModelVolume &volume, const Transform3d &world) {
+        const indexed_triangle_set &its = volume.mesh().its;
+        std::vector<Vec2d>          image(its.vertices.size());
+        std::vector<double>         depth(its.vertices.size());
+        for (size_t i = 0; i < its.vertices.size(); ++i) {
+            const Vec3d point = world * its.vertices[i].cast<double>();
+            image[i]          = frame.to_image(point) * double(size);
+            depth[i]          = frame.depth(point);
+        }
+        const int owner_id = static_cast<int>(grid.owners.size());
+        grid.owners.push_back(GridOwner{object_idx, instance_idx, volume_idx, world});
+        for (size_t f = 0; f < its.indices.size(); ++f) {
+            const auto & tri = its.indices[f];
+            const Vec2d &ga = image[tri(0)], &gb = image[tri(1)], &gc = image[tri(2)];
+            const double da = depth[tri(0)], db = depth[tri(1)], dc = depth[tri(2)];
+            const Vec2d  centre = (ga + gb + gc) / 3.;
+            put(static_cast<int>(std::floor(centre.x())), static_cast<int>(std::floor(centre.y())), static_cast<float>((da + db + dc) / 3.), owner_id, static_cast<int>(f));
+            const double area = cross2(ga, gb, gc);
+            if (std::abs(area) < 1e-12)
+                continue;
+            const int x0 = std::max(0, static_cast<int>(std::floor(std::min({ga.x(), gb.x(), gc.x()}))));
+            const int x1 = std::min(size - 1, static_cast<int>(std::ceil(std::max({ga.x(), gb.x(), gc.x()}))));
+            const int y0 = std::max(0, static_cast<int>(std::floor(std::min({ga.y(), gb.y(), gc.y()}))));
+            const int y1 = std::min(size - 1, static_cast<int>(std::ceil(std::max({ga.y(), gb.y(), gc.y()}))));
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x) {
+                    const Vec2d  p(x + 0.5, y + 0.5);
+                    const double wa = cross2(gb, gc, p) / area, wb = cross2(gc, ga, p) / area, wc = cross2(ga, gb, p) / area;
+                    if (wa < 0. || wb < 0. || wc < 0.)
+                        continue;
+                    put(x, y, static_cast<float>(wa * da + wb * db + wc * dc), owner_id, static_cast<int>(f));
+                }
+        }
+    });
+}
+
+size_t instances_on_plate(Plater &plater, size_t plate_idx)
+{
+    size_t         count  = 0;
+    const Model &  model  = plater.model();
+    PartPlateList &plates = plater.get_partplate_list();
+    for (size_t object_idx = 0; object_idx < model.objects.size(); ++object_idx)
+        if (model.objects[object_idx] != nullptr)
+            for (size_t instance_idx = 0; instance_idx < model.objects[object_idx]->instances.size(); ++instance_idx)
+                if (on_plate(plates, object_idx, instance_idx, plate_idx))
+                    ++count;
+    return count;
+}
+
+std::string render_picture(Plater &plater, size_t plate_idx, const ViewFrame &frame, unsigned int size)
+{
+    // Drawn at twice the size and averaged down, for smooth edges.
+    const int factor = size <= 1024 ? 2 : 1;
+    Canvas    canvas(static_cast<int>(size) * factor);
+    canvas.clear(Vec3d(0.93, 0.93, 0.93));
+
+    // The plate, unless the camera is below it.
+    PartPlate *plate = plater.get_partplate_list().get_plate(static_cast<int>(plate_idx));
+    if (plate != nullptr && frame.elevation > 0.5) {
+        const BoundingBoxf3 box = plate->get_build_volume();
+        const Vec3d corners[4] = {Vec3d(box.min.x(), box.min.y(), -0.05), Vec3d(box.max.x(), box.min.y(), -0.05), Vec3d(box.max.x(), box.max.y(), -0.05),
+                                  Vec3d(box.min.x(), box.max.y(), -0.05)};
+        const Vec3d plate_colour(0.80, 0.82, 0.84);
+        canvas.triangle(frame.to_image(corners[0]), frame.to_image(corners[1]), frame.to_image(corners[2]), frame.depth(corners[0]), frame.depth(corners[1]),
+                        frame.depth(corners[2]), plate_colour);
+        canvas.triangle(frame.to_image(corners[0]), frame.to_image(corners[2]), frame.to_image(corners[3]), frame.depth(corners[0]), frame.depth(corners[2]),
+                        frame.depth(corners[3]), plate_colour);
+    }
+
+    for_each_part(plater, plate_idx, -1, [&](size_t, size_t, size_t, const ModelVolume &volume, const Transform3d &world) {
+        const int base = std::max(1, volume.extruder_id());
+        if (volume.mmu_segmentation_facets.empty()) {
+            draw_mesh(canvas, frame, volume.mesh().its, world, slot_colour(base));
+            return;
+        }
+        std::vector<indexed_triangle_set> per_state;
+        volume.mmu_segmentation_facets.get_facets(volume, per_state);
+        for (size_t state = 0; state < per_state.size(); ++state)
+            if (!per_state[state].indices.empty())
+                draw_mesh(canvas, frame, per_state[state], world, slot_colour(state == 0 ? base : static_cast<int>(state)));
+    });
+
+    std::vector<unsigned char> image(size_t(size) * size * 3);
+    for (unsigned int y = 0; y < size; ++y)
+        for (unsigned int x = 0; x < size; ++x)
+            for (int channel = 0; channel < 3; ++channel) {
+                int sum = 0;
+                for (int dy = 0; dy < factor; ++dy)
+                    for (int dx = 0; dx < factor; ++dx)
+                        sum += canvas.pixels[(size_t(y * factor + dy) * canvas.size + (x * factor + dx)) * 3 + channel];
+                image[(size_t(y) * size + x) * 3 + channel] = static_cast<unsigned char>(sum / (factor * factor));
+            }
+
+    size_t png_size = 0;
+    void * png_data = tdefl_write_image_to_png_file_in_memory_ex(static_cast<const void *>(image.data()), static_cast<int>(size), static_cast<int>(size), 3,
+                                                                 &png_size, MZ_DEFAULT_COMPRESSION, 0);
+    if (png_data == nullptr || png_size == 0) {
+        if (png_data != nullptr)
+            mz_free(png_data);
+        throw ToolError("The image could not be encoded.");
+    }
+    std::string encoded;
+    encoded.resize(boost::beast::detail::base64::encoded_size(png_size));
+    encoded.resize(boost::beast::detail::base64::encode(static_cast<void *>(&encoded[0]), static_cast<const void *>(png_data), png_size));
+    mz_free(png_data);
+    return encoded;
 }
 
 } // namespace Mcp
