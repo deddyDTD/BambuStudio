@@ -1210,7 +1210,7 @@ json paint_despeckle(const json &arguments)
         const Zones zones     = find_zones(job);
         const auto &neighbors = job.painter->get_neighbors();
         const int   count     = job.painter->roots();
-        const auto  small     = [&](int zone) {
+        const auto  tiny      = [&](int zone) {
             const Zone &z = zones.zones[static_cast<size_t>(zone)];
             return z.area < largest && (allowed.empty() || allowed[static_cast<size_t>(z.state)]);
         };
@@ -1219,20 +1219,20 @@ json paint_despeckle(const json &arguments)
         std::map<int, std::map<int, int>> votes;
         for (int f = 0; f < count; ++f) {
             const int zone = zones.label[static_cast<size_t>(f)];
-            if (!small(zone))
+            if (!tiny(zone))
                 continue;
             for (int side = 0; side < 3; ++side) {
                 const int next = neighbors[static_cast<size_t>(f)](side);
                 if (next < 0 || next >= count)
                     continue;
                 const int other = zones.label[static_cast<size_t>(next)];
-                if (other != zone && !small(other))
+                if (other != zone && !tiny(other))
                     ++votes[zone][zones.state[static_cast<size_t>(next)]];
             }
         }
         std::vector<int> new_state(zones.zones.size(), -1);
         for (size_t zone = 0; zone < zones.zones.size(); ++zone) {
-            if (!small(static_cast<int>(zone)))
+            if (!tiny(static_cast<int>(zone)))
                 continue;
             const auto found = votes.find(static_cast<int>(zone));
             if (found == votes.end()) {
