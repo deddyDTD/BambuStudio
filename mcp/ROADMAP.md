@@ -54,11 +54,20 @@ its section of the specification matches the code.
   `paint_view_fill` takes an outline (`within`) and several points, `view_render` has
   `shading` `shape` and `edges` and lights dark colours, `view_pick` takes several points and
   reports depth, `paint_info` counts zones, `paint_despeckle` removes small ones, and the
-  frame object carries its plate. Syntax checked against the application headers; **not yet
-  built and not yet tried against the running window.**
-- Known gap: a picture taken almost straight from above or below with `focus` was reported
-  cut at its borders; not reproduced by reading the code.
-- Known gap: `paint_despeckle` does not smooth jagged borders.
+  frame object carries its plate. Built on Windows x64 and tried by the connected assistant:
+  all of it worked except that `connected` changed nothing on a figure made of one mesh,
+  the fill with an outline also painted hidden faces, and `paint_shape` with `dry_run`
+  returned no picture.
+- Answer to the third trial: `depth_mm` now wraps around what is shown instead of following
+  the mesh; `paint_view_fill` stays on the shown surface and takes `max_turn_deg`;
+  `paint_shape`, `paint_despeckle` and the new `paint_smooth` return pictures; `paint_shape`
+  has a `cylinder`; `slice_result` reports the warnings of the slicing steps;
+  `support_check`, `overhangs` in `view_render` and the `support` argument of the painting
+  tools are new. Syntax checked against the application headers; **not yet built and not
+  yet tried against the running window.**
+- Known gap: `plate_arrange` on one plate moved a single small object off the plate in two
+  trials. The position matches the place the arrange job gives to an item it reports as not
+  fitting. Not known yet whether the Arrange command of the window does the same.
 - Known gap: undo right after `filament_remove` brings back painting that refers to the
   removed slot.
 - Known gap: importing a 3MF that does not come from Bambu Studio opens the colour

@@ -177,6 +177,31 @@ json slice_result(const json &arguments)
     }
     info["warnings"] = std::move(warnings);
 
+    // What the slicing steps themselves reported, such as an object that needs supports: the
+    // window shows these as notifications.
+    json process = json::array();
+    if (Print *print = plate.fff_print()) {
+        const auto add = [&process](const PrintStateBase::StateWithWarnings &state, const std::string &object) {
+            for (const PrintStateBase::Warning &warning : state.warnings) {
+                if (!warning.current)
+                    continue;
+                json item;
+                item["level"] = warning.level == PrintStateBase::WarningLevel::CRITICAL ? "error" : "warning";
+                item["text"]  = warning.message;
+                if (!object.empty())
+                    item["object"] = object;
+                process.push_back(std::move(item));
+            }
+        };
+        for (int step = 0; step < static_cast<int>(psCount); ++step)
+            add(print->step_state_with_warnings(static_cast<PrintStep>(step)), std::string());
+        for (const PrintObject *object : print->objects())
+            if (object != nullptr)
+                for (int step = 0; step < static_cast<int>(posCount); ++step)
+                    add(object->step_state_with_warnings(static_cast<PrintObjectStep>(step)), object->model_object() != nullptr ? object->model_object()->name : std::string());
+    }
+    info["process_warnings"] = std::move(process);
+
     info["toolpath_outside_plate"] = result->toolpath_outside;
     info["check_error_code"]       = result->gcode_check_result.error_code;
     if (result->conflict_result.has_value())
@@ -399,8 +424,13 @@ void register_slice_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
 
     {
         json properties = json{{"size", json{{"type", "integer"}, {"minimum", ImageSizeLowest}, {"maximum", ImageSizeHighest}}},
-                               {"shading", json{{"type", "string"}, {"enum", json::array({"colours", "shape"})},
-                                                {"description", "shape draws every object in one grey, to read the relief alone. Default colours."}}},
+                               {"shading", json{{"type", "string"}, {"enum", json::array({"colours", "shape", "supports"})},
+                                                {"description", "shape draws every object in one grey, to read the relief alone; supports draws the "
+                                                                "support painting, forced blue and blocked red. Default colours."}}},
+                               {"overhangs", json{{"type", "boolean"},
+                                                  {"description", "Mark in orange the surface that hangs over at less than overhang_angle_deg from the plate "
+                                                                  "and does not lie on it: where supports would be needed. Default false."}}},
+                               {"overhang_angle_deg", json{{"type", "number"}, {"description", "Default: support_threshold_angle of the process settings."}}},
                                {"edges", json{{"type", "boolean"},
                                               {"description", "Draw over the picture the edges of the model sharper than angle_deg, and its open borders: "
                                                               "where paint_view_fill stops with the same angle_deg. Default false."}}},

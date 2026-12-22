@@ -42,14 +42,15 @@ AI client  <--MCP (Streamable HTTP, 127.0.0.1)-->  McpServer  -->  UI thread  --
 
 ### 2.1 Current state of the implementation
 
-Forty-five tools are implemented. None of them talks to a printer.
+Forty-seven tools are implemented. None of them talks to a printer.
 
 | Group | Tools |
 |---|---|
 | Look | `app_status`, `project_info`, `plate_list`, `object_info`, `view_render`, `view_pick`, `file_list` |
 | Settings, read | `option_search`, `option_describe`, `preset_list`, `config_get` |
 | Settings, change | `config_set`, `preset_select`, `filament_set_colour`, `filament_add`, `filament_remove`, `object_set_filament` |
-| Colour painting | `paint_info`, `paint_shape`, `paint_view_polygon`, `paint_view_stroke`, `paint_view_fill`, `paint_replace`, `paint_despeckle`, `paint_clear` |
+| Colour painting | `paint_info`, `paint_shape`, `paint_view_polygon`, `paint_view_stroke`, `paint_view_fill`, `paint_replace`, `paint_despeckle`, `paint_smooth`, `paint_clear` |
+| Supports | `support_check`; painting supports is the `support` argument of `paint_shape`, `paint_view_polygon` and `paint_view_stroke` |
 | Project | `project_new`, `project_open`, `project_save`, `model_import` |
 | Objects | `object_transform`, `object_copy`, `object_delete` |
 | Plates | `plate_add`, `plate_remove`, `plate_select`, `plate_set`, `plate_arrange`, `plate_orient` |
@@ -102,13 +103,21 @@ Rules the tools follow:
   edits. Triangles crossed by the edge of the painted area are subdivided down to
   `detail_mm`; `paint_view_fill` and `paint_despeckle` work on whole triangles. Painting on a
   picture reaches the surface the picture shows, or `depth_mm` behind it, or everything with
-  `through`. With `depth_mm` the painting stays on surface joined, inside the painted area,
-  to the surface shown, unless `connected` is false. `only_over` limits a painting to
+  `through`. `depth_mm` wraps around what is shown: it follows the surface for at most that
+  far and does not step onto hidden surface that faces the camera from more than 1.5 mm
+  behind, which is another layer of the model even where both are one mesh; `connected`
+  false turns that off. `paint_view_fill` stays on the shown surface in the same way. `only_over` limits a painting to
   surface that has one of the listed slots now (0: not painted); inside triangles that hold
   several colours it works piece by piece. `dry_run` changes nothing and answers with the
   area and a picture of what would be painted. `paint_view_fill` takes several starting
   points and an outline, `within`, it never leaves. `paint_info` with `islands` counts the
-  separate patches of every slot and lists the smallest. The tools are refused while a tool
+  separate patches of every slot and lists the smallest; `paint_smooth` evens out borders
+  on fine meshes. `paint_shape` has a `cylinder`, the band around a limb.
+- **Supports.** `support_check` measures the overhanging surface of an object before
+  slicing, and `view_render` shows it with `overhangs`. The painting tools paint supports
+  when given `support` (`enforce`, `block`, `none`) in place of `filament`; `view_render`
+  with `shading` `supports` shows them. `slice_result` reports as `process_warnings` what
+  the slicing steps said, such as an object that needs supports. The tools are refused while a tool
   of the 3D view is open in the window.
 
 It is switched on and off in Preferences

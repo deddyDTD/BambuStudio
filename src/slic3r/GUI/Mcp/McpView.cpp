@@ -209,8 +209,11 @@ struct Canvas
     }
 };
 
-void draw_mesh(Canvas &canvas, const ViewFrame &frame, const indexed_triangle_set &its, const Transform3d &world, const Vec3d &colour)
+// overhang_cos above 0 marks the faces that look down more steeply than that cosine and do not lie on the plate.
+void draw_mesh(Canvas &canvas, const ViewFrame &frame, const indexed_triangle_set &its, const Transform3d &world, const Vec3d &colour, double overhang_cos = -1.)
 {
+    const Vec3d  overhang_colour(1.0, 0.50, 0.0);
+    const double outward = world.linear().determinant() < 0. ? -1. : 1.;
     // Light from the upper left of the camera, with enough ambient light to keep shadows readable.
     const Vec3d light = (frame.to_camera + 0.35 * frame.up - 0.25 * frame.right).normalized();
     std::vector<Vec3d> points(its.vertices.size());
@@ -227,8 +230,9 @@ void draw_mesh(Canvas &canvas, const ViewFrame &frame, const indexed_triangle_se
         const double lit   = std::abs(normal.dot(light));
         const double shade = 0.38 + 0.62 * lit;
         const double added = 0.16 * lit * lit;
+        const bool   overhang = overhang_cos > 0. && -outward * normal.z() > overhang_cos && std::min({a.z(), b.z(), c.z()}) > 0.3;
         canvas.triangle(frame.to_image(a), frame.to_image(b), frame.to_image(c), frame.depth(a), frame.depth(b), frame.depth(c),
-                        colour * shade + Vec3d(added, added, added));
+                        (overhang ? overhang_colour : colour) * shade + Vec3d(added, added, added));
     }
 }
 
@@ -281,9 +285,17 @@ void picture_options_argument(const json &arguments, PictureOptions &options)
 {
     if (has_argument(arguments, "shading")) {
         const std::string shading = string_argument(arguments, "shading");
-        if (shading != "colours" && shading != "shape")
-            throw ToolError("Argument \"shading\" must be \"colours\" or \"shape\".");
-        options.colours = shading == "colours";
+        if (shading != "colours" && shading != "shape" && shading != "supports")
+            throw ToolError("Argument \"shading\" must be \"colours\", \"shape\" or \"supports\".");
+        options.colours  = shading == "colours";
+        options.supports = shading == "supports";
+    }
+    options.overhangs          = bool_argument(arguments, "overhangs", false);
+    options.overhang_angle_deg = support_threshold_angle();
+    if (has_argument(arguments, "overhang_angle_deg")) {
+        options.overhang_angle_deg = finite_number(arguments.at("overhang_angle_deg"), "Argument \"overhang_angle_deg\"");
+        if (options.overhang_angle_deg < 1. || options.overhang_angle_deg > 89.)
+            throw ToolError("Argument \"overhang_angle_deg\" must be between 1 and 89.");
     }
     options.edges = bool_argument(arguments, "edges", false);
     if (has_argument(arguments, "angle_deg")) {
@@ -291,6 +303,18 @@ void picture_options_argument(const json &arguments, PictureOptions &options)
         if (options.edge_angle_deg <= 0. || options.edge_angle_deg > 180.)
             throw ToolError("Argument \"angle_deg\" must be larger than 0 and at most 180.");
     }
+}
+
+double support_threshold_angle()
+{
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    if (bundle != nullptr)
+        if (const ConfigOption *option = bundle->prints.get_edited_preset().config.option("support_threshold_angle")) {
+            const double angle = std::atof(option->serialize().c_str());
+            if (angle >= 1. && angle <= 89.)
+                return angle;
+        }
+    return 30.;
 }
 
 Vec3d slot_colour(int slot)
@@ -524,30 +548,36 @@ std::string render_picture(Plater &plater, size_t plate_idx, const ViewFrame &fr
                         frame.depth(corners[3]), plate_colour);
     }
 
-    const Vec3d highlight_colour(0.10, 1.00, 0.25);
+    const Vec3d  highlight_colour(0.10, 1.00, 0.25);
+    const Vec3d  grey(0.72, 0.72, 0.72);
+    const double overhang_cos = options.overhangs ? std::cos(options.overhang_angle_deg * Pi / 180.) : -1.;
     for_each_part(plater, plate_idx, -1, [&](size_t, size_t, size_t, const ModelVolume &volume, const Transform3d &world) {
         const int base = std::max(1, volume.extruder_id());
         const PictureOverlay *overlay = nullptr;
         for (const PictureOverlay &candidate : options.overlays)
             if (candidate.volume == &volume)
                 overlay = &candidate;
-        if (overlay == nullptr && (!options.colours || volume.mmu_segmentation_facets.empty())) {
-            draw_mesh(canvas, frame, volume.mesh().its, world, options.colours ? slot_colour(base) : Vec3d(0.72, 0.72, 0.72));
+        const FacetsAnnotation &stored_painting = options.supports ? volume.supported_facets : volume.mmu_segmentation_facets;
+        const bool              plain           = !options.supports && !options.colours;
+        if (overlay == nullptr && (plain || stored_painting.empty())) {
+            draw_mesh(canvas, frame, volume.mesh().its, world, options.colours && !options.supports ? slot_colour(base) : grey, overhang_cos);
             return;
         }
         std::vector<indexed_triangle_set>        stored;
         const std::vector<indexed_triangle_set> *per_state = overlay != nullptr ? &overlay->per_state : &stored;
         if (overlay == nullptr)
-            volume.mmu_segmentation_facets.get_facets(volume, stored);
+            stored_painting.get_facets(volume, stored);
         for (size_t state = 0; state < per_state->size(); ++state) {
             if ((*per_state)[state].indices.empty())
                 continue;
-            Vec3d colour(0.72, 0.72, 0.72);
+            Vec3d colour = grey;
             if (overlay != nullptr && overlay->highlight == static_cast<int>(state))
                 colour = highlight_colour;
+            else if (options.supports)
+                colour = state == 1 ? Vec3d(0.20, 0.45, 1.0) : (state == 2 ? Vec3d(1.0, 0.22, 0.18) : grey);
             else if (options.colours)
                 colour = slot_colour(state == 0 ? base : static_cast<int>(state));
-            draw_mesh(canvas, frame, (*per_state)[state], world, colour);
+            draw_mesh(canvas, frame, (*per_state)[state], world, colour, overhang_cos);
         }
     });
     if (options.edges)

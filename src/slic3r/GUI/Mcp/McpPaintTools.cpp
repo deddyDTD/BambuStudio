@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <queue>
 #include <string>
 #include <utility>
 #include <vector>
@@ -282,7 +283,7 @@ constexpr int StateHighest = static_cast<int>(EnforcerBlockerType::ExtruderMax);
 class Painter : public TriangleSelector
 {
 public:
-    explicit Painter(const ModelVolume &volume) : TriangleSelector(volume.mesh()) { deserialize(volume.mmu_segmentation_facets.get_data(), false); }
+    Painter(const ModelVolume &volume, const FacetsAnnotation &data) : TriangleSelector(volume.mesh()) { deserialize(data.get_data(), false); }
 
     // Triangles of the mesh; they come first in the list of triangles.
     int  roots() const { return m_orig_size_indices; }
@@ -336,27 +337,60 @@ struct Job
 {
     size_t                   part_idx{0};
     ModelVolume *            volume{nullptr};
+    FacetsAnnotation *       data{nullptr}; // the painting worked on: colours, or supports
     Transform3d              world{Transform3d::Identity()};
     std::unique_ptr<Painter> painter;
 };
 
-Job make_job(const Target &target, size_t part_idx)
+Job make_job(const Target &target, size_t part_idx, bool support = false)
 {
     Job job;
     job.part_idx = part_idx;
     job.volume   = target.object->volumes[part_idx];
+    job.data     = support ? &job.volume->supported_facets : &job.volume->mmu_segmentation_facets;
     job.world    = target.instance_matrix * job.volume->get_matrix();
-    job.painter.reset(new Painter(*job.volume));
+    job.painter.reset(new Painter(*job.volume, *job.data));
     return job;
 }
 
-std::vector<Job> make_jobs(const Target &target)
+std::vector<Job> make_jobs(const Target &target, bool support = false)
 {
     std::vector<Job> jobs;
     for (size_t part_idx : target.parts)
         if (!target.object->volumes[part_idx]->mesh().its.indices.empty())
-            jobs.push_back(make_job(target, part_idx));
+            jobs.push_back(make_job(target, part_idx, support));
     return jobs;
+}
+
+// What a tool paints with: a filament slot, or a support mark.
+struct Paint
+{
+    bool support{false};
+    int  state{0}; // filament slot; for supports 1: forced, 2: blocked, 0: no mark
+};
+
+Paint paint_argument(const json &arguments)
+{
+    Paint paint;
+    if (has_argument(arguments, "support")) {
+        if (has_argument(arguments, "filament"))
+            throw ToolError("Give either \"filament\", to paint a colour, or \"support\", to paint supports.");
+        const std::string kind = string_argument(arguments, "support");
+        paint.support          = true;
+        if (kind == "enforce")
+            paint.state = static_cast<int>(EnforcerBlockerType::ENFORCER);
+        else if (kind == "block")
+            paint.state = static_cast<int>(EnforcerBlockerType::BLOCKER);
+        else if (kind == "none")
+            paint.state = 0;
+        else
+            throw ToolError("Argument \"support\" must be \"enforce\", \"block\" or \"none\".");
+        return paint;
+    }
+    if (!has_argument(arguments, "filament"))
+        throw ToolError("Missing argument \"filament\" (or \"support\" to paint supports).");
+    paint.state = filament_argument(arguments);
+    return paint;
 }
 
 WorldTriangle world_triangle(const Transform3d &world, const std::array<Vec3f, 3> &corners)
@@ -488,46 +522,105 @@ double state_area(const Job &job, int state)
     return area;
 }
 
+// Hands the painting of the jobs to a picture, with one slot drawn in the highlight colour.
+void add_overlays(const std::vector<Job> &jobs, int highlight, PictureOptions &picture)
+{
+    for (const Job &job : jobs) {
+        PictureOverlay overlay;
+        overlay.volume    = job.volume;
+        overlay.highlight = highlight;
+        job.painter->get_facets(overlay.per_state);
+        picture.overlays.push_back(std::move(overlay));
+    }
+}
+
 // Stores the painting of the jobs. In a dry run nothing is stored: the area painted with
 // the dry state is measured and handed to the picture as an overlay.
-json finish_painting(Plater &plater, GLCanvas3D &canvas, const Target &target, std::vector<Job> &jobs, int filament, int state, bool dry, const Tally &tally,
+json finish_painting(Plater &plater, GLCanvas3D &canvas, const Target &target, std::vector<Job> &jobs, const Paint &paint, int state, bool dry, const Tally &tally,
                      PictureOptions &picture)
 {
     json result;
-    result["object"]            = target.object_idx + 1;
-    result["filament"]          = filament;
+    result["object"] = target.object_idx + 1;
+    if (paint.support)
+        result["support"] = paint.state == 1 ? "enforce" : (paint.state == 2 ? "block" : "none");
+    else
+        result["filament"] = paint.state;
     result["triangles_touched"] = tally.touched;
+    picture.supports            = paint.support;
     if (dry) {
         double area = 0.;
-        for (const Job &job : jobs) {
+        for (const Job &job : jobs)
             area += state_area(job, state);
-            PictureOverlay overlay;
-            overlay.volume    = job.volume;
-            overlay.highlight = state;
-            job.painter->get_facets(overlay.per_state);
-            picture.overlays.push_back(std::move(overlay));
-        }
+        add_overlays(jobs, state, picture);
         result["dry_run"]  = true;
         result["changed"]  = false;
         result["area_mm2"] = round3(area);
-        result["note"]     = "Nothing was changed. area_mm2 is the surface the same call without dry_run would paint; a picture shows it in vivid green.";
+        result["note"]     = "Nothing was changed. area_mm2 is the surface the same call without dry_run would paint; the picture shows it in vivid green.";
         return result;
     }
 
-    plater.take_snapshot("Color Painting");
+    plater.take_snapshot(paint.support ? "Support painting" : "Color Painting");
     bool changed = false;
     for (Job &job : jobs)
-        changed |= job.volume->mmu_segmentation_facets.set(*job.painter);
+        changed |= job.data->set(*job.painter);
     if (changed)
         refresh_after_paint(plater, canvas, target.object_idx);
     result["changed"] = changed;
     if (tally.limited)
         result["note"] = "The edge of the painted area is coarser than asked: the object reached the limit of subdivision. Paint smaller areas or use a larger detail_mm.";
     else if (!changed)
-        result["note"] = "Nothing was painted: the area does not meet the surface of the object, or it already had this filament.";
+        result["note"] = "Nothing was painted: the area does not meet the surface of the object, or it already was painted so.";
+    else if (paint.support)
+        result["note"] = "Look at the result with view_render and shading supports. Forced areas get supports only while supports are enabled in the "
+                         "settings (enable_support); with support_type normal(manual) or tree(manual) supports grow only there. The painting "
+                         "invalidates slice results.";
     else
         result["note"] = "Look at the result with view_render. The painting invalidates slice results.";
     return result;
+}
+
+// Adds the picture of the frame when asked for; a dry run always shows what it would paint.
+void add_picture(json &result, Plater &plater, size_t plate_idx, const ViewFrame &frame, const json &arguments, const PictureOptions &picture, bool dry)
+{
+    if (dry || bool_argument(arguments, "return_image", false))
+        result["_image"] = json{{"data", render_picture(plater, plate_idx, frame, PictureSize, picture)}, {"mimeType", "image/png"}};
+}
+
+// The frame of a picture that goes with a tool working on one object: the one the arguments
+// describe, framed on that object unless they say otherwise.
+ViewFrame object_frame(Plater &plater, const json &arguments, const Target &target, size_t &plate_idx)
+{
+    json described = arguments;
+    if (!has_argument(arguments, "frame") && !has_argument(arguments, "focus"))
+        described["focus"] = target.object_idx + 1;
+    return frame_argument(plater, described, plate_idx);
+}
+
+// A cylinder between two points: the band around a limb.
+Coverage classify_cylinder(const WorldTriangle &t, const Vec3d &from, const Vec3d &to, double radius)
+{
+    const Vec3d  axis   = to - from;
+    const double length = axis.squaredNorm();
+    const auto   inside = [&](const Vec3d &p) {
+        const double along = (p - from).dot(axis) / length;
+        return along >= 0. && along <= 1. && (p - (from + axis * along)).norm() <= radius;
+    };
+    const std::array<Vec3d, 7> samples = {t[0], t[1], t[2], (t[0] + t[1]) / 2., (t[1] + t[2]) / 2., (t[2] + t[0]) / 2., (t[0] + t[1] + t[2]) / 3.};
+    int                        count   = 0;
+    for (const Vec3d &sample : samples)
+        if (inside(sample))
+            ++count;
+    if (count == static_cast<int>(samples.size()))
+        return Coverage::Full;
+    if (count > 0)
+        return Coverage::Partial;
+    // No sample is inside: a large triangle may still cross the cylinder.
+    for (int step = 0; step <= 8; ++step) {
+        const Vec3d on_axis = from + axis * (step / 8.);
+        if ((closest_point_on_triangle(on_axis, t[0], t[1], t[2]) - on_axis).norm() <= radius)
+            return Coverage::Partial;
+    }
+    return Coverage::None;
 }
 
 // Faces whose outward direction is within an angle of a given direction.
@@ -556,7 +649,7 @@ json paint_shape(const json &arguments)
     require_idle(plater);
     GLCanvas3D & canvas   = require_canvas(plater);
     const Target target   = target_argument(plater, arguments);
-    const int    filament = filament_argument(arguments);
+    const Paint  paint    = paint_argument(arguments);
     const double detail   = detail_argument(arguments);
     const bool   dry      = bool_argument(arguments, "dry_run", false);
 
@@ -583,8 +676,17 @@ json paint_shape(const json &arguments)
         if (radius <= 0.)
             throw ToolError("Argument \"radius\" must be larger than 0.");
         classify = [center, radius](const WorldTriangle &t) { return classify_sphere(t, center, radius); };
+    } else if (shape == "cylinder") {
+        const Vec3d  from   = vec3_argument(arguments, "from");
+        const Vec3d  to     = vec3_argument(arguments, "to");
+        const double radius = number_argument(arguments, "radius");
+        if ((to - from).norm() < 1e-6)
+            throw ToolError("Arguments \"from\" and \"to\" must be two different points.");
+        if (radius <= 0.)
+            throw ToolError("Argument \"radius\" must be larger than 0.");
+        classify = [from, to, radius](const WorldTriangle &t) { return classify_cylinder(t, from, to, radius); };
     } else
-        throw ToolError("Argument \"shape\" must be \"all\", \"height\", \"box\" or \"sphere\".");
+        throw ToolError("Argument \"shape\" must be \"all\", \"height\", \"box\", \"sphere\" or \"cylinder\".");
 
     const bool facing = has_argument(arguments, "facing");
     Vec3d      direction = Vec3d::UnitZ();
@@ -601,8 +703,8 @@ json paint_shape(const json &arguments)
         }
     }
 
-    std::vector<Job> jobs  = make_jobs(target);
-    const int        state = dry ? unused_state(jobs) : filament;
+    std::vector<Job> jobs  = make_jobs(target, paint.support);
+    const int        state = dry ? unused_state(jobs) : paint.state;
     Tally            tally;
     for (Job &job : jobs) {
         std::vector<char> mask;
@@ -611,7 +713,15 @@ json paint_shape(const json &arguments)
         paint_job(job, state, detail, classify, facing ? &mask : nullptr, allowed, tally);
     }
     PictureOptions picture;
-    return finish_painting(plater, canvas, target, jobs, filament, state, dry, tally, picture);
+    json           result = finish_painting(plater, canvas, target, jobs, paint, state, dry, tally, picture);
+    if (dry || bool_argument(arguments, "return_image", false)) {
+        size_t          plate_idx = 0;
+        const ViewFrame frame     = object_frame(plater, arguments, target, plate_idx);
+        result["plate"]           = plate_idx + 1;
+        result["frame"]           = frame_json(frame, plate_idx);
+        add_picture(result, plater, plate_idx, frame, arguments, picture, dry);
+    }
+    return result;
 }
 
 std::vector<Vec2d> points_argument(const json &arguments, const char *name, size_t fewest)
@@ -690,43 +800,96 @@ std::vector<char> surface_mask(const ModelVolume &volume, const Transform3d &wor
     return mask;
 }
 
-// Of the triangles in reach, those joined to the shown surface inside the region: walks from
-// the shown triangles the region meets over neighbours in reach the region meets. A nearby
-// body that only lies behind the region, without being joined to it there, is left out.
-std::vector<char> connected_mask(Job &job, const std::vector<char> &shown, const std::vector<char> &reach, const Classifier &classify)
+// What a painting with depth_mm reaches: it wraps around the feature the picture shows.
+// From the shown triangles (inside the region, when a classifier is given) it follows the
+// surface for at most depth_mm, over triangles in reach. It does not step onto hidden surface
+// that faces the camera from well behind: that is another layer of the model, such as the
+// body behind a fist, even where the two are one mesh.
+std::vector<char> wrap_mask(Job &job, const ViewFrame &frame, const DepthGrid &grid, const std::vector<char> &shown, const std::vector<char> &reach, double depth_mm,
+                            const Classifier *classify)
 {
     const indexed_triangle_set &its       = job.volume->mesh().its;
     const int                   count     = static_cast<int>(its.indices.size());
     const auto &                neighbors = job.painter->get_neighbors();
     const Transform3d &         world     = job.world;
+    const double                outward   = world.linear().determinant() < 0. ? -1. : 1.;
+    const double                layer_gap = 1.5 + 2. * frame.extent / grid.size;
 
+    const auto corners = [&](int f) {
+        const auto &tri = its.indices[static_cast<size_t>(f)];
+        return WorldTriangle{world * its.vertices[tri(0)].cast<double>(), world * its.vertices[tri(1)].cast<double>(), world * its.vertices[tri(2)].cast<double>()};
+    };
     // 0: not asked yet, 1: the region meets the triangle, 2: it does not.
     std::vector<char> met(static_cast<size_t>(count), 0);
     const auto        meets = [&](int f) {
+        if (classify == nullptr)
+            return true;
         char &known = met[static_cast<size_t>(f)];
-        if (known == 0) {
-            const auto &        tri = its.indices[static_cast<size_t>(f)];
-            const WorldTriangle t   = {world * its.vertices[tri(0)].cast<double>(), world * its.vertices[tri(1)].cast<double>(), world * its.vertices[tri(2)].cast<double>()};
-            known                   = classify(t) != Coverage::None ? 1 : 2;
-        }
+        if (known == 0)
+            known = (*classify)(corners(f)) != Coverage::None ? 1 : 2;
         return known == 1;
     };
+    const auto another_layer = [&](const WorldTriangle &t) {
+        const Vec3d  normal = (t[1] - t[0]).cross(t[2] - t[0]);
+        const double length = normal.norm();
+        if (length < 1e-12 || outward * normal.dot(frame.to_camera) / length < 0.3)
+            return false; // turned sideways or away: a side or the back of the feature in front
+        const Vec3d centre = (t[0] + t[1] + t[2]) / 3.;
+        const Vec2d image  = frame.to_image(centre);
+        if (!grid.inside(image))
+            return true;
+        return frame.depth(centre) - double(grid.depth[grid.cell_of(image)]) > layer_gap;
+    };
 
-    std::vector<char> mask(static_cast<size_t>(count), 0);
-    std::vector<int>  queue;
+    using Entry = std::pair<double, int>;
+    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> frontier;
+    std::vector<float>                                                  distance(static_cast<size_t>(count), std::numeric_limits<float>::max());
+    std::vector<Vec3d>                                                  centres(static_cast<size_t>(count));
+    std::vector<char>                                                   mask(static_cast<size_t>(count), 0);
     for (int f = 0; f < count; ++f)
         if (shown[static_cast<size_t>(f)] && meets(f)) {
-            mask[static_cast<size_t>(f)] = 1;
-            queue.push_back(f);
+            const WorldTriangle t           = corners(f);
+            centres[static_cast<size_t>(f)]  = (t[0] + t[1] + t[2]) / 3.;
+            distance[static_cast<size_t>(f)] = 0.f;
+            mask[static_cast<size_t>(f)]     = 1;
+            frontier.emplace(0., f);
         }
-    for (size_t head = 0; head < queue.size(); ++head)
+    while (!frontier.empty()) {
+        const Entry entry = frontier.top();
+        frontier.pop();
+        const int f = entry.second;
+        if (entry.first > double(distance[static_cast<size_t>(f)]) + 1e-6)
+            continue;
         for (int side = 0; side < 3; ++side) {
-            const int next = neighbors[static_cast<size_t>(queue[head])](side);
-            if (next < 0 || next >= count || mask[static_cast<size_t>(next)] || !reach[static_cast<size_t>(next)] || !meets(next))
+            const int next = neighbors[static_cast<size_t>(f)](side);
+            if (next < 0 || next >= count || shown[static_cast<size_t>(next)] || !reach[static_cast<size_t>(next)] || !meets(next))
                 continue;
-            mask[static_cast<size_t>(next)] = 1;
-            queue.push_back(next);
+            const WorldTriangle t = corners(next);
+            if (!mask[static_cast<size_t>(next)]) {
+                if (another_layer(t))
+                    continue;
+                centres[static_cast<size_t>(next)] = (t[0] + t[1] + t[2]) / 3.;
+            }
+            const double reached = entry.first + (centres[static_cast<size_t>(next)] - centres[static_cast<size_t>(f)]).norm();
+            if (reached > depth_mm || reached >= double(distance[static_cast<size_t>(next)]))
+                continue;
+            distance[static_cast<size_t>(next)] = static_cast<float>(reached);
+            mask[static_cast<size_t>(next)]     = 1;
+            frontier.emplace(reached, next);
         }
+    }
+    return mask;
+}
+
+// The triangles of a part a tool working on a picture may touch.
+std::vector<char> picture_mask(Job &job, const Target &target, const ViewFrame &frame, const DepthGrid &grid, double depth_mm, bool connected, const Classifier *classify)
+{
+    const int         owner_id = grid.owner_of(target.object_idx, target.instance_idx, job.part_idx);
+    std::vector<char> mask     = surface_mask(*job.volume, job.world, frame, grid, owner_id, 0.);
+    if (depth_mm > 0.) {
+        const std::vector<char> reach = surface_mask(*job.volume, job.world, frame, grid, owner_id, depth_mm);
+        mask                          = connected ? wrap_mask(job, frame, grid, mask, reach, depth_mm, classify) : reach;
+    }
     return mask;
 }
 
@@ -740,13 +903,6 @@ double depth_argument(const json &arguments)
     return value;
 }
 
-// Adds the picture of the frame when asked for; a dry run always shows what it would paint.
-void add_picture(json &result, Plater &plater, size_t plate_idx, const ViewFrame &frame, const json &arguments, const PictureOptions &picture, bool dry)
-{
-    if (dry || bool_argument(arguments, "return_image", false))
-        result["_image"] = json{{"data", render_picture(plater, plate_idx, frame, PictureSize, picture)}, {"mimeType", "image/png"}};
-}
-
 // Paints what a region drawn on a picture covers. make_classifier gets the frame of the picture.
 json paint_on_picture(const json &arguments, const std::function<Classifier(const ViewFrame &)> &make_classifier)
 {
@@ -754,7 +910,7 @@ json paint_on_picture(const json &arguments, const std::function<Classifier(cons
     require_idle(plater);
     GLCanvas3D & canvas    = require_canvas(plater);
     const Target target    = target_argument(plater, arguments);
-    const int    filament  = filament_argument(arguments);
+    const Paint  paint     = paint_argument(arguments);
     const double detail    = detail_argument(arguments);
     const bool   through   = bool_argument(arguments, "through", false);
     const double depth_mm  = depth_argument(arguments);
@@ -770,24 +926,18 @@ json paint_on_picture(const json &arguments, const std::function<Classifier(cons
     if (!through)
         fill_depth_grid(grid, plater, plate_idx, frame);
 
-    std::vector<Job> jobs  = make_jobs(target);
-    const int        state = dry ? unused_state(jobs) : filament;
+    std::vector<Job> jobs  = make_jobs(target, paint.support);
+    const int        state = dry ? unused_state(jobs) : paint.state;
     Tally            tally;
     for (Job &job : jobs) {
         std::vector<char> mask;
-        if (!through) {
-            const int owner_id = grid.owner_of(target.object_idx, target.instance_idx, job.part_idx);
-            mask               = surface_mask(*job.volume, job.world, frame, grid, owner_id, 0.);
-            if (depth_mm > 0.) {
-                const std::vector<char> reach = surface_mask(*job.volume, job.world, frame, grid, owner_id, depth_mm);
-                mask                          = connected ? connected_mask(job, mask, reach, classify) : reach;
-            }
-        }
+        if (!through)
+            mask = picture_mask(job, target, frame, grid, depth_mm, connected, &classify);
         paint_job(job, state, detail, classify, through ? nullptr : &mask, allowed, tally);
     }
 
     PictureOptions picture;
-    json           result = finish_painting(plater, canvas, target, jobs, filament, state, dry, tally, picture);
+    json           result = finish_painting(plater, canvas, target, jobs, paint, state, dry, tally, picture);
     result["plate"]       = plate_idx + 1;
     result["frame"]       = frame_json(frame, plate_idx);
     add_picture(result, plater, plate_idx, frame, arguments, picture, dry);
@@ -929,6 +1079,15 @@ json paint_view_fill(const json &arguments)
             throw ToolError("Argument \"max_radius_mm\" must be larger than 0.");
     }
     const bool stop_at_colour = bool_argument(arguments, "stop_at_colour", true);
+    double turn = -1.;
+    if (has_argument(arguments, "max_turn_deg")) {
+        turn = number_argument(arguments, "max_turn_deg");
+        if (turn <= 0. || turn > 180.)
+            throw ToolError("Argument \"max_turn_deg\" must be larger than 0 and at most 180.");
+    }
+    const bool   through   = bool_argument(arguments, "through", false);
+    const double depth_mm  = depth_argument(arguments);
+    const bool   connected = bool_argument(arguments, "connected", true);
 
     size_t          plate_idx = 0;
     const ViewFrame frame     = frame_argument(plater, arguments, plate_idx);
@@ -954,6 +1113,12 @@ json paint_view_fill(const json &arguments)
     const int                   count   = static_cast<int>(its.indices.size());
     const auto &                neighbors = painter.get_neighbors();
     const int                   state     = dry ? unused_state(jobs) : filament;
+
+    // Like the other tools that work on a picture, the fill stays on the surface the picture shows.
+    std::vector<char> visible;
+    if (!through)
+        visible = picture_mask(job, target, frame, grid, depth_mm, connected, nullptr);
+    const double turn_limit = turn > 0. ? std::cos(turn * M_PI / 180.) : -2.;
 
     // Normal and centre of every triangle, in world space.
     std::vector<Vec3d> normals(static_cast<size_t>(count), Vec3d::Zero()), centres(static_cast<size_t>(count));
@@ -989,7 +1154,11 @@ json paint_view_fill(const json &arguments)
                 const int next = neighbors[static_cast<size_t>(f)](side);
                 if (next < 0 || next >= count || taken[static_cast<size_t>(next)])
                     continue;
+                if (!visible.empty() && !visible[static_cast<size_t>(next)])
+                    continue;
                 if (normals[static_cast<size_t>(f)].dot(normals[static_cast<size_t>(next)]) < limit)
+                    continue;
+                if (normals[static_cast<size_t>(hit.facet)].dot(normals[static_cast<size_t>(next)]) < turn_limit)
                     continue;
                 if (radius > 0. && (centres[static_cast<size_t>(next)] - seed).norm() > radius)
                     continue;
@@ -1017,14 +1186,17 @@ json paint_view_fill(const json &arguments)
     Tally tally;
     tally.touched = queue.size();
     PictureOptions picture;
-    json           result = finish_painting(plater, canvas, target, jobs, filament, state, dry, tally, picture);
+    Paint paint;
+    paint.state           = filament;
+    json           result = finish_painting(plater, canvas, target, jobs, paint, state, dry, tally, picture);
     result["part"]        = job.part_idx + 1;
     result["plate"]       = plate_idx + 1;
     result["frame"]       = frame_json(frame, plate_idx);
     result["area_mm2"]    = round3(area);
     if (!dry)
-        result["note"] = "The fill stops at edges sharper than angle_deg, at the outline given as within, at max_radius_mm from its point and where the "
-                         "colour changes. If it spread too far use undo and try again with dry_run, which shows the area without painting.";
+        result["note"] = "The fill stays on the surface the picture shows and stops at edges sharper than angle_deg, at the outline given as within, "
+                         "at max_radius_mm from its point, where the surface has turned by max_turn_deg and where the colour changes. If it spread "
+                         "too far use undo and try again with dry_run, which shows the area without painting.";
     add_picture(result, plater, plate_idx, frame, arguments, picture, dry);
     return result;
 }
@@ -1201,6 +1373,7 @@ json paint_despeckle(const json &arguments)
     }
 
     std::vector<Job> jobs = make_jobs(target);
+    const int        dry_state = dry ? unused_state(jobs) : 0;
     size_t           removed = 0, kept = 0;
     double           area    = 0.;
     json             examples = json::array();
@@ -1255,12 +1428,11 @@ json paint_despeckle(const json &arguments)
                                         {"area_mm2", round3(zones.zones[zone].area)},
                                         {"position", vec3_json(zones.zones[zone].centre)}});
         }
-        if (!dry)
-            for (int f = 0; f < count; ++f) {
-                const int to = new_state[static_cast<size_t>(zones.label[static_cast<size_t>(f)])];
-                if (to >= 0)
-                    job.painter->set_facet(f, static_cast<EnforcerBlockerType>(to));
-            }
+        for (int f = 0; f < count; ++f) {
+            const int to = new_state[static_cast<size_t>(zones.label[static_cast<size_t>(f)])];
+            if (to >= 0)
+                job.painter->set_facet(f, static_cast<EnforcerBlockerType>(dry ? dry_state : to));
+        }
     }
 
     bool changed = false;
@@ -1281,7 +1453,266 @@ json paint_despeckle(const json &arguments)
     result["dry_run"]       = dry;
     result["changed"]       = changed;
     result["note"]          = "A removed zone took the colour most of its border touches; filament 0 is surface that is not painted. zones_left are small "
-                              "zones touching only other small zones. Borders are not smoothed.";
+                              "zones touching only other small zones. Smooth the borders with paint_smooth.";
+    if (dry || bool_argument(arguments, "return_image", false)) {
+        PictureOptions picture;
+        if (dry)
+            add_overlays(jobs, dry_state, picture);
+        size_t          plate_idx = 0;
+        const ViewFrame frame     = object_frame(plater, arguments, target, plate_idx);
+        result["plate"]           = plate_idx + 1;
+        result["frame"]           = frame_json(frame, plate_idx);
+        add_picture(result, plater, plate_idx, frame, arguments, picture, dry);
+    }
+    return result;
+}
+
+json paint_smooth(const json &arguments)
+{
+    Plater &plater = require_plater();
+    require_idle(plater);
+    GLCanvas3D & canvas = require_canvas(plater);
+    const Target target = target_argument(plater, arguments);
+    const bool   dry    = bool_argument(arguments, "dry_run", false);
+    const std::vector<char> allowed = only_over_argument(arguments);
+
+    double radius = 1.;
+    if (has_argument(arguments, "radius_mm")) {
+        radius = number_argument(arguments, "radius_mm");
+        if (radius < 0.1 || radius > 10.)
+            throw ToolError("Argument \"radius_mm\" must be between 0.1 and 10.");
+    }
+
+    std::vector<Job> jobs      = make_jobs(target);
+    const int        dry_state = dry ? unused_state(jobs) : 0;
+    size_t           changed_triangles = 0, too_large = 0;
+    double           area = 0.;
+    for (Job &job : jobs) {
+        if (job.volume->mmu_segmentation_facets.empty())
+            continue;
+        Painter &                   painter   = *job.painter;
+        const indexed_triangle_set &its       = job.volume->mesh().its;
+        const int                   count     = painter.roots();
+        const auto &                neighbors = painter.get_neighbors();
+
+        std::vector<int>    state(static_cast<size_t>(count));
+        std::vector<double> size(static_cast<size_t>(count)), longest(static_cast<size_t>(count));
+        std::vector<Vec3d>  centres(static_cast<size_t>(count));
+        for (int f = 0; f < count; ++f) {
+            const auto &tri = its.indices[static_cast<size_t>(f)];
+            const Vec3d a = job.world * its.vertices[tri(0)].cast<double>(), b = job.world * its.vertices[tri(1)].cast<double>(), c = job.world * its.vertices[tri(2)].cast<double>();
+            state[static_cast<size_t>(f)]   = painter.dominant_state(f);
+            size[static_cast<size_t>(f)]    = triangle_area(a, b, c);
+            longest[static_cast<size_t>(f)] = std::max({(b - a).norm(), (c - b).norm(), (a - c).norm()});
+            centres[static_cast<size_t>(f)] = (a + b + c) / 3.;
+        }
+
+        // Every triangle on a border between colours takes the colour that covers most of the
+        // surface within the radius around it. All decisions are taken on the painting as it was.
+        std::vector<int> decided(static_cast<size_t>(count), -1), stamp(static_cast<size_t>(count), -1), queue;
+        for (int f = 0; f < count; ++f) {
+            const int own    = state[static_cast<size_t>(f)];
+            bool      border = painter.split(f);
+            for (int side = 0; side < 3 && !border; ++side) {
+                const int next = neighbors[static_cast<size_t>(f)](side);
+                border         = next >= 0 && next < count && state[static_cast<size_t>(next)] != own;
+            }
+            if (!border || (!allowed.empty() && !allowed[static_cast<size_t>(own)]))
+                continue;
+            // A triangle larger than the radius is left alone: recolouring it whole would move the border by more than asked.
+            if (longest[static_cast<size_t>(f)] > 2. * radius) {
+                ++too_large;
+                continue;
+            }
+            std::array<double, StateHighest + 1> votes{};
+            queue.assign(1, f);
+            stamp[static_cast<size_t>(f)] = f;
+            for (size_t head = 0; head < queue.size(); ++head) {
+                const int at = queue[head];
+                votes[static_cast<size_t>(state[static_cast<size_t>(at)])] += size[static_cast<size_t>(at)];
+                for (int side = 0; side < 3; ++side) {
+                    const int next = neighbors[static_cast<size_t>(at)](side);
+                    if (next < 0 || next >= count || stamp[static_cast<size_t>(next)] == f || (centres[static_cast<size_t>(next)] - centres[static_cast<size_t>(f)]).norm() > radius)
+                        continue;
+                    stamp[static_cast<size_t>(next)] = f;
+                    queue.push_back(next);
+                }
+            }
+            const int winner = static_cast<int>(std::max_element(votes.begin(), votes.end()) - votes.begin());
+            if (winner != own || painter.split(f))
+                decided[static_cast<size_t>(f)] = winner;
+        }
+        for (int f = 0; f < count; ++f) {
+            const int to = decided[static_cast<size_t>(f)];
+            if (to < 0)
+                continue;
+            if (to != state[static_cast<size_t>(f)]) {
+                ++changed_triangles;
+                area += size[static_cast<size_t>(f)];
+                painter.set_facet(f, static_cast<EnforcerBlockerType>(dry ? dry_state : to));
+            } else if (!dry)
+                painter.set_facet(f, static_cast<EnforcerBlockerType>(to));
+        }
+    }
+
+    bool changed = false;
+    if (!dry) {
+        plater.take_snapshot("Color Painting");
+        for (Job &job : jobs)
+            changed |= job.volume->mmu_segmentation_facets.set(*job.painter);
+        if (changed)
+            refresh_after_paint(plater, canvas, target.object_idx);
+    }
+    json result;
+    result["object"]            = target.object_idx + 1;
+    result["radius_mm"]         = radius;
+    result["triangles_changed"] = changed_triangles;
+    result["area_mm2"]          = round3(area);
+    result["triangles_skipped_as_large"] = too_large;
+    result["dry_run"]           = dry;
+    result["changed"]           = changed;
+    result["note"]              = "Border triangles took the colour covering most of the surface within radius_mm, and pieces of cut triangles were joined: "
+                                  "the border now follows the edges of the mesh. On a coarse mesh little changes, see triangles_skipped_as_large. Repeat "
+                                  "for a stronger effect; details narrower than the radius shrink.";
+    if (dry || bool_argument(arguments, "return_image", false)) {
+        PictureOptions picture;
+        if (dry)
+            add_overlays(jobs, dry_state, picture);
+        size_t          plate_idx = 0;
+        const ViewFrame frame     = object_frame(plater, arguments, target, plate_idx);
+        result["plate"]           = plate_idx + 1;
+        result["frame"]           = frame_json(frame, plate_idx);
+        add_picture(result, plater, plate_idx, frame, arguments, picture, dry);
+    }
+    return result;
+}
+
+// Tells where an object hangs over, before slicing.
+json support_check(const json &arguments)
+{
+    Plater &     plater = require_plater();
+    const Target target = target_argument(plater, arguments);
+
+    double angle = support_threshold_angle();
+    if (has_argument(arguments, "overhang_angle_deg")) {
+        angle = number_argument(arguments, "overhang_angle_deg");
+        if (angle < 1. || angle > 89.)
+            throw ToolError("Argument \"overhang_angle_deg\" must be between 1 and 89.");
+    }
+    const double limit = std::cos(angle * M_PI / 180.);
+
+    struct Patch
+    {
+        size_t part{0};
+        double area{0.};
+        double lowest{0.};
+        Vec3d  centre{Vec3d::Zero()};
+    };
+    std::vector<Patch> patches;
+    double             total = 0.;
+    bool               painted = false;
+    for (size_t part_idx : target.parts) {
+        const ModelVolume &volume = *target.object->volumes[part_idx];
+        painted |= !volume.supported_facets.empty();
+        if (volume.mesh().its.indices.empty())
+            continue;
+        Job                         job       = make_job(target, part_idx);
+        const indexed_triangle_set &its       = volume.mesh().its;
+        const int                   count     = job.painter->roots();
+        const auto &                neighbors = job.painter->get_neighbors();
+        const double                outward   = job.world.linear().determinant() < 0. ? -1. : 1.;
+
+        std::vector<char>   hangs(static_cast<size_t>(count), 0);
+        std::vector<double> size(static_cast<size_t>(count)), low(static_cast<size_t>(count));
+        std::vector<Vec3d>  centres(static_cast<size_t>(count));
+        for (int f = 0; f < count; ++f) {
+            const auto &tri = its.indices[static_cast<size_t>(f)];
+            const Vec3d a = job.world * its.vertices[tri(0)].cast<double>(), b = job.world * its.vertices[tri(1)].cast<double>(), c = job.world * its.vertices[tri(2)].cast<double>();
+            const Vec3d  normal = (b - a).cross(c - a);
+            const double length = normal.norm();
+            size[static_cast<size_t>(f)]    = 0.5 * length;
+            low[static_cast<size_t>(f)]     = std::min({a.z(), b.z(), c.z()});
+            centres[static_cast<size_t>(f)] = (a + b + c) / 3.;
+            // Looking down more steeply than the angle, and not lying on the plate.
+            hangs[static_cast<size_t>(f)] = length > 1e-12 && -outward * normal.z() / length > limit && low[static_cast<size_t>(f)] > 0.3 ? 1 : 0;
+        }
+        std::vector<char> seen(static_cast<size_t>(count), 0);
+        std::vector<int>  queue;
+        for (int first = 0; first < count; ++first) {
+            if (!hangs[static_cast<size_t>(first)] || seen[static_cast<size_t>(first)])
+                continue;
+            Patch patch;
+            patch.part   = part_idx;
+            patch.lowest = low[static_cast<size_t>(first)];
+            Vec3d sum    = Vec3d::Zero();
+            queue.assign(1, first);
+            seen[static_cast<size_t>(first)] = 1;
+            for (size_t head = 0; head < queue.size(); ++head) {
+                const int f = queue[head];
+                patch.area += size[static_cast<size_t>(f)];
+                patch.lowest = std::min(patch.lowest, low[static_cast<size_t>(f)]);
+                sum += centres[static_cast<size_t>(f)] * size[static_cast<size_t>(f)];
+                for (int side = 0; side < 3; ++side) {
+                    const int next = neighbors[static_cast<size_t>(f)](side);
+                    if (next < 0 || next >= count || seen[static_cast<size_t>(next)] || !hangs[static_cast<size_t>(next)])
+                        continue;
+                    seen[static_cast<size_t>(next)] = 1;
+                    queue.push_back(next);
+                }
+            }
+            if (patch.area > 1e-9)
+                patch.centre = sum / patch.area;
+            total += patch.area;
+            patches.push_back(patch);
+        }
+    }
+    std::sort(patches.begin(), patches.end(), [](const Patch &l, const Patch &r) { return l.area > r.area; });
+
+    json listed = json::array();
+    for (size_t i = 0; i < patches.size() && i < IslandsListed; ++i)
+        listed.push_back(json{{"part", patches[i].part + 1},
+                              {"area_mm2", round3(patches[i].area)},
+                              {"lowest_z", round3(patches[i].lowest)},
+                              {"position", vec3_json(patches[i].centre)}});
+
+    const auto setting = [&target](const char *key) {
+        const ConfigOption *option = target.object->config.option(key);
+        std::string         from   = "object";
+        if (option == nullptr) {
+            option = wxGetApp().preset_bundle->prints.get_edited_preset().config.option(key);
+            from   = "process";
+        }
+        return option == nullptr ? json(nullptr) : json{{"value", option->serialize()}, {"from", from}};
+    };
+
+    json result;
+    result["object"]             = target.object_idx + 1;
+    result["overhang_angle_deg"] = round3(angle);
+    result["overhang_mm2"]       = round3(total);
+    result["overhang_patches"]   = patches.size();
+    result["largest_patches"]    = std::move(listed);
+    result["support_painted"]    = painted;
+    result["settings"]           = json{{"enable_support", setting("enable_support")},
+                                        {"support_type", setting("support_type")},
+                                        {"support_threshold_angle", setting("support_threshold_angle")}};
+    result["note"] = "overhang_mm2 is the surface that looks down at less than overhang_angle_deg from the plate and does not lie on it, measured on "
+                     "the model in its present orientation; it does not know about bridges, which print without supports over short spans. "
+                     "view_render with overhangs shows it. To decide: slice and read process_warnings of slice_result, turn supports on with "
+                     "config_set, force or block them with the support argument of the painting tools, or turn the object.";
+    if (bool_argument(arguments, "return_image", false)) {
+        PictureOptions picture;
+        picture.colours            = false;
+        picture.overhangs          = true;
+        picture.overhang_angle_deg = angle;
+        json described             = arguments;
+        if (!has_argument(arguments, "frame") && !has_argument(arguments, "view") && !has_argument(arguments, "elevation_deg"))
+            described["elevation_deg"] = -25;
+        size_t          plate_idx = 0;
+        const ViewFrame frame     = object_frame(plater, described, target, plate_idx);
+        result["plate"]           = plate_idx + 1;
+        result["frame"]           = frame_json(frame, plate_idx);
+        add_picture(result, plater, plate_idx, frame, arguments, picture, false);
+    }
     return result;
 }
 
@@ -1329,16 +1760,19 @@ json paint_clear(const json &arguments)
     GLCanvas3D & canvas = require_canvas(plater);
     const Target target = target_argument(plater, arguments);
 
+    const bool support = bool_argument(arguments, "support", false);
+    const auto data    = [support](ModelVolume &volume) -> FacetsAnnotation & { return support ? volume.supported_facets : volume.mmu_segmentation_facets; };
+
     bool painted = false;
     for (size_t part_idx : target.parts)
-        painted |= !target.object->volumes[part_idx]->mmu_segmentation_facets.empty();
+        painted |= !data(*target.object->volumes[part_idx]).empty();
     if (painted) {
         plater.take_snapshot("Reset selection");
         for (size_t part_idx : target.parts)
-            target.object->volumes[part_idx]->mmu_segmentation_facets.reset();
+            data(*target.object->volumes[part_idx]).reset();
         refresh_after_paint(plater, canvas, target.object_idx);
     }
-    return json{{"object", target.object_idx + 1}, {"changed", painted}};
+    return json{{"object", target.object_idx + 1}, {"cleared", support ? "support painting" : "colour painting"}, {"changed", painted}};
 }
 
 json paint_info(const json &arguments)
@@ -1381,6 +1815,19 @@ json paint_info(const json &arguments)
         item["surface_mm2"]       = round3(total);
         item["painted"]           = std::move(painted);
         item["unpainted_mm2"]     = round3(std::max(0., total - painted_area));
+        if (!volume.supported_facets.empty()) {
+            std::vector<indexed_triangle_set> marks;
+            volume.supported_facets.get_facets(volume, marks);
+            const auto mark_area = [&](size_t state) {
+                double area = 0.;
+                if (state < marks.size())
+                    for (const auto &tri : marks[state].indices)
+                        area += triangle_area(world * marks[state].vertices[tri(0)].cast<double>(), world * marks[state].vertices[tri(1)].cast<double>(),
+                                              world * marks[state].vertices[tri(2)].cast<double>());
+                return round3(area);
+            };
+            item["support_painted"] = json{{"enforce_mm2", mark_area(1)}, {"block_mm2", mark_area(2)}};
+        }
 
         if (islands && !its.indices.empty()) {
             Job         job   = make_job(target, part_idx);
@@ -1428,12 +1875,14 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
     const json point_property    = json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"minItems", 2}, {"maxItems", 2}};
     const json image_property    = json{{"type", "boolean"}, {"description", "Also return the picture of the same frame after the change. Default false."}};
     const json depth_property    = json{{"type", "number"}, {"minimum", 0},
-                                        {"description", "How far behind the surface the picture shows the painting reaches, in mm. Default 0: only that surface. "
-                                                        "1 to 3 closes folds and the sides of thin features."}};
+                                        {"description", "How far the painting goes beyond the surface the picture shows, in mm. Default 0: only that "
+                                                        "surface. It wraps around what is shown: it follows the surface for at most this far, so 1 to 3 "
+                                                        "closes folds and a value above the thickness of an arm paints its back as well, and it does not "
+                                                        "step onto another layer of the model lying behind, such as the body behind a fist."}};
     const json through_property  = json{{"type", "boolean"}, {"description", "Paint everything behind as well, with no limit. Default false."}};
     const json connected_property = json{{"type", "boolean"},
-                                         {"description", "With depth_mm: reach only surface joined, inside the painted region, to the surface the picture shows, so "
-                                                         "that another body lying close behind stays clean. Default true."}};
+                                         {"description", "False turns the wrapping of depth_mm off: everything within depth_mm behind the shown surface is "
+                                                         "painted, whatever it belongs to. Default true."}};
     const json only_property     = json{{"type", "array"}, {"items", json{{"type", "integer"}, {"minimum", 0}}}, {"minItems", 1},
                                         {"description", "Paint only where the surface has one of these filament slots now; 0 stands for surface that is "
                                                         "not painted. Example: filament 1 with only_over [4] turns what is slot 4 inside the area back into "
@@ -1441,6 +1890,9 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
     const json dry_property      = json{{"type", "boolean"},
                                         {"description", "Change nothing: answer with area_mm2, the surface that would be painted, and with a picture that "
                                                         "shows it in vivid green. Default false."}};
+    const json support_property  = json{{"type", "string"}, {"enum", json::array({"enforce", "block", "none"})},
+                                        {"description", "Instead of filament: paint supports, like the Support Painting tool. enforce asks for supports "
+                                                        "under the area, block forbids them, none removes the mark."}};
     const std::string picture_note = std::string(" The picture is described as for view_render: pass the frame object it returned, or the same "
                                                  "plate, view, azimuth_deg, elevation_deg, focus and zoom. ");
 
@@ -1461,66 +1913,79 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
         "paint_info",
         "Tells how the surface of an object is painted: for every model part its number of triangles, its surface in mm2 and "
         "the surface painted with each filament slot. With islands true it also counts the zones, the separate patches, of every "
-        "slot and lists the smallest ones with their position in mm: that is where stains are left. Read-only.",
+        "slot and lists the smallest ones with their position in mm: that is where stains are left. Painted supports are "
+        "reported as support_painted. Read-only.",
         make_schema(json{{"object", object_property}, {"part", part_property}, {"instance", instance_property}, {"islands", json{{"type", "boolean"}}}},
                     json::array({"object"})),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_info(arguments); }); }});
 
-    registry.add(Tool{
-        "paint_shape",
-        "Paints the surface of an object with a filament slot, like the Color Painting tool, inside a shape given in world "
-        "coordinates in mm (the coordinates object_info and view_pick report; z is the height above the plate): all (the whole "
-        "surface), height (between z_min and z_max), box (between the corners min and max) or sphere (center and radius). With "
-        "facing, only faces turned towards that direction are painted, within facing_angle_deg (default 45): [0, 0, 1] is "
-        "upwards. Triangles crossed by the edge of the shape are cut finer, down to detail_mm. Later painting covers earlier "
-        "painting. Can be undone.",
-        make_schema(json{{"object", object_property},
-                         {"part", part_property},
-                         {"instance", instance_property},
-                         {"filament", filament_property},
-                         {"shape", json{{"type", "string"}, {"enum", json::array({"all", "height", "box", "sphere"})}}},
-                         {"z_min", json{{"type", "number"}}},
-                         {"z_max", json{{"type", "number"}}},
-                         {"min", vec3_property},
-                         {"max", vec3_property},
-                         {"center", vec3_property},
-                         {"radius", json{{"type", "number"}}},
-                         {"facing", vec3_property},
-                         {"facing_angle_deg", json{{"type", "number"}}},
-                         {"only_over", only_property},
-                         {"dry_run", dry_property},
-                         {"detail_mm", detail_property}},
-                    json::array({"object", "filament", "shape"})),
-        [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_shape(arguments); }); }});
+    {
+        json properties = json{{"object", object_property},
+                               {"part", part_property},
+                               {"instance", instance_property},
+                               {"filament", filament_property},
+                               {"support", support_property},
+                               {"shape", json{{"type", "string"}, {"enum", json::array({"all", "height", "box", "sphere", "cylinder"})}}},
+                               {"z_min", json{{"type", "number"}}},
+                               {"z_max", json{{"type", "number"}}},
+                               {"min", vec3_property},
+                               {"max", vec3_property},
+                               {"center", vec3_property},
+                               {"radius", json{{"type", "number"}}},
+                               {"from", vec3_property},
+                               {"to", vec3_property},
+                               {"facing", vec3_property},
+                               {"facing_angle_deg", json{{"type", "number"}}},
+                               {"only_over", only_property},
+                               {"dry_run", dry_property},
+                               {"return_image", image_property},
+                               {"detail_mm", detail_property}};
+        add_view_properties(properties);
+        registry.add(Tool{
+            "paint_shape",
+            "Paints the surface of an object with a filament slot, like the Color Painting tool, inside a shape given in world "
+            "coordinates in mm (the coordinates object_info and view_pick report; z is the height above the plate): all (the whole "
+            "surface), height (between z_min and z_max), box (between the corners min and max), sphere (center and radius) or "
+            "cylinder (everything within radius of the line from one point to another: a band around an arm or a leg, with a "
+            "clean edge all the way round; take the two points with view_pick and give a radius larger than the limb is thick). "
+            "With facing, only faces turned towards that direction are painted, within facing_angle_deg (default 45): [0, 0, 1] "
+            "is upwards. With support in place of filament it paints supports. Triangles crossed by the edge of the shape are "
+            "cut finer, down to detail_mm. Later painting covers earlier painting. dry_run and return_image answer with a "
+            "picture, framed on the object unless a view or frame is given. Can be undone.",
+            make_schema(std::move(properties), json::array({"object", "shape"})),
+            [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_shape(arguments); }); }});
+    }
 
     registry.add(Tool{
         "paint_view_polygon",
         "Paints with a filament slot the part of an object that lies inside a polygon drawn on a picture from view_render." + picture_note +
-            "By default only the surface the picture shows is painted; depth_mm reaches a little behind it, staying on surface "
-            "joined to the shown one unless connected is false, and through paints everything behind. only_over limits the "
-            "painting to surface of given colours; dry_run shows the area without painting. Triangles crossed by the outline "
-            "are cut finer, down to detail_mm. Can be undone.",
+            "By default only the surface the picture shows is painted; depth_mm wraps around it and through paints everything "
+            "behind. only_over limits the painting to surface of given colours; dry_run shows the area without painting. With "
+            "support in place of filament it paints supports. Triangles crossed by the outline are cut finer, down to "
+            "detail_mm. Can be undone.",
         picture_schema(json{{"polygon", json{{"type", "array"}, {"items", point_property}, {"minItems", 3}, {"maxItems", PolygonPointsHighest},
                                              {"description", "Outline as [x, y] points in order, fractions of the picture."}}},
+                            {"support", support_property},
                             {"depth_mm", depth_property},
                             {"connected", connected_property},
                             {"through", through_property},
                             {"detail_mm", detail_property}},
-                       json::array({"object", "filament", "polygon"})),
+                       json::array({"object", "polygon"})),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_view_polygon(arguments); }); }});
 
     registry.add(Tool{
         "paint_view_stroke",
         "Paints with a filament slot along a line drawn on a picture from view_render, like a brush stroke: points is the line "
         "as [x, y] fractions of the picture, one point for a dot, and width_mm its width on the object. Good for borders, thin "
-        "bands and touching up." + picture_note + "depth_mm, connected, through, only_over, dry_run and detail_mm work as for paint_view_polygon. Can be undone.",
+        "bands and touching up." + picture_note + "depth_mm, connected, through, only_over, dry_run, support and detail_mm work as for paint_view_polygon. Can be undone.",
         picture_schema(json{{"points", json{{"type", "array"}, {"items", point_property}, {"minItems", 1}, {"maxItems", PolygonPointsHighest}}},
                             {"width_mm", json{{"type", "number"}, {"minimum", 0.1}, {"maximum", 200}}},
+                            {"support", support_property},
                             {"depth_mm", depth_property},
                             {"connected", connected_property},
                             {"through", through_property},
                             {"detail_mm", detail_property}},
-                       json::array({"object", "filament", "points", "width_mm"})),
+                       json::array({"object", "points", "width_mm"})),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_view_stroke(arguments); }); }});
 
     registry.add(Tool{
@@ -1528,15 +1993,21 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
         "Paints with a filament slot the area around one point of a picture from view_render, or around several given as points: "
         "it starts on the surface shown there and spreads from triangle to triangle while the angle between neighbours stays "
         "below angle_deg, within max_radius_mm of its point if given, and, unless stop_at_colour is false, only over surface of "
-        "the colour found at the point (or of the colours in only_over). With within, an outline drawn on the picture, the "
-        "fill never leaves the outline, and angle_deg defaults to 180 instead of 25: this is the sure way on smooth models, "
-        "where no angle fits. Whole triangles are painted. Try it with dry_run first; view_render with edges shows where a "
-        "given angle_deg stops." + picture_note + "Can be undone.",
+        "the colour found at the point (or of the colours in only_over). It stays on the surface the picture shows; depth_mm "
+        "and through work as for paint_view_polygon. With within, an outline drawn on the picture, the fill never leaves the "
+        "outline, and angle_deg defaults to 180 instead of 25: this is the sure way on smooth models, where no angle fits. "
+        "max_turn_deg stops it where the surface has turned that far from the direction it faces at the point, which holds it "
+        "on one side of a rounded shape. Whole triangles are painted. Try it with dry_run first; view_render with edges shows "
+        "where a given angle_deg stops." + picture_note + "Can be undone.",
         picture_schema(json{{"point", point_property},
                             {"points", json{{"type", "array"}, {"items", point_property}, {"minItems", 1}, {"maxItems", PolygonPointsHighest},
                                             {"description", "Several starting points instead of point, all on one part."}}},
                             {"angle_deg", json{{"type", "number"}}},
                             {"max_radius_mm", json{{"type", "number"}}},
+                            {"max_turn_deg", json{{"type", "number"}}},
+                            {"depth_mm", depth_property},
+                            {"connected", connected_property},
+                            {"through", through_property},
                             {"stop_at_colour", json{{"type", "boolean"}, {"description", "Do not spread over surface of another colour. Default true."}}},
                             {"within", json{{"type", "array"}, {"items", point_property}, {"minItems", 3}, {"maxItems", PolygonPointsHighest},
                                             {"description", "Outline as [x, y] points on the picture that the fill must stay inside."}}}},
@@ -1566,26 +2037,67 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
                     json::array({"object", "filament"})),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_replace(arguments); }); }});
 
-    registry.add(Tool{
-        "paint_despeckle",
-        "Cleans the colour painting of an object: every zone, a joined patch of one colour, smaller than max_area_mm2 "
-        "(default 2) takes the colour most of its border touches. only_over limits it to zones of given slots, 0 being "
-        "surface left unpainted. dry_run only counts and lists them. Small details painted on purpose, such as eyes, go too "
-        "if they are below the size: check with dry_run or paint_info islands first. Can be undone.",
-        make_schema(json{{"object", object_property},
-                         {"part", part_property},
-                         {"instance", instance_property},
-                         {"max_area_mm2", json{{"type", "number"}}},
-                         {"only_over", only_property},
-                         {"dry_run", json{{"type", "boolean"}}}},
-                    json::array({"object"})),
-        [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_despeckle(arguments); }); }});
+    {
+        json properties = json{{"object", object_property},
+                               {"part", part_property},
+                               {"instance", instance_property},
+                               {"max_area_mm2", json{{"type", "number"}}},
+                               {"only_over", only_property},
+                               {"dry_run", dry_property},
+                               {"return_image", image_property}};
+        add_view_properties(properties);
+        registry.add(Tool{
+            "paint_despeckle",
+            "Cleans the colour painting of an object: every zone, a joined patch of one colour, smaller than max_area_mm2 "
+            "(default 2) takes the colour most of its border touches. only_over limits it to zones of given slots, 0 being "
+            "surface left unpainted. dry_run only counts and lists them and shows them in a picture, framed on the object "
+            "unless a view or frame is given. Small details painted on purpose, such as eyes, go too if they are below the "
+            "size: check with dry_run or paint_info islands first. Can be undone.",
+            make_schema(std::move(properties), json::array({"object"})),
+            [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_despeckle(arguments); }); }});
+    }
+
+    {
+        json properties = json{{"object", object_property},
+                               {"part", part_property},
+                               {"instance", instance_property},
+                               {"radius_mm", json{{"type", "number"}, {"minimum", 0.1}, {"maximum", 10}, {"description", "Default 1."}}},
+                               {"only_over", only_property},
+                               {"dry_run", dry_property},
+                               {"return_image", image_property}};
+        add_view_properties(properties);
+        registry.add(Tool{
+            "paint_smooth",
+            "Smooths the jagged borders between colours of an object: every triangle on a border takes the colour that covers "
+            "most of the surface within radius_mm around it. only_over limits it to triangles of given slots. dry_run shows "
+            "in a picture what would change. Works on whole triangles, so it suits fine meshes; details narrower than the "
+            "radius shrink. Can be undone.",
+            make_schema(std::move(properties), json::array({"object"})),
+            [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_smooth(arguments); }); }});
+    }
+
+    {
+        json properties = json{{"object", object_property},
+                               {"part", part_property},
+                               {"instance", instance_property},
+                               {"overhang_angle_deg", json{{"type", "number"}, {"description", "Default: support_threshold_angle of the process settings."}}},
+                               {"return_image", json{{"type", "boolean"}, {"description", "Also return a picture from below with the overhangs in orange."}}}};
+        add_view_properties(properties);
+        registry.add(Tool{
+            "support_check",
+            "Tells, before slicing, where an object hangs over in its present orientation: the surface that looks down at less "
+            "than overhang_angle_deg from the plate, the largest such patches with their position, the support settings in "
+            "force and whether supports are painted on it. Use it to decide whether to enable supports, to force or block "
+            "them with the support argument of the painting tools, or to turn the object. Read-only.",
+            make_schema(std::move(properties), json::array({"object"})),
+            [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return support_check(arguments); }); }});
+    }
 
     registry.add(Tool{
         "paint_clear",
         "Removes all colour painting from an object, or from one part of it. The surface is then printed with the filament "
-        "of the object or part again. Can be undone.",
-        make_schema(json{{"object", object_property}, {"part", part_property}}, json::array({"object"})),
+        "of the object or part again. With support true it removes the support painting instead. Can be undone.",
+        make_schema(json{{"object", object_property}, {"part", part_property}, {"support", json{{"type", "boolean"}}}}, json::array({"object"})),
         [run_on_ui](const json &arguments) { return run_on_ui([arguments] { return paint_clear(arguments); }); }});
 }
 

@@ -98,6 +98,9 @@ struct PictureOverlay
 struct PictureOptions
 {
     bool                        colours{true};    // false: every object in one grey, to read the shape alone
+    bool                        supports{false};  // draw the support painting in place of the colours: forced blue, blocked red
+    bool                        overhangs{false}; // mark in orange the surface steeper than overhang_angle_deg that is not on the plate
+    double                      overhang_angle_deg{30.};
     bool                        edges{false};     // draw the edges of the model sharper than edge_angle_deg
     double                      edge_angle_deg{25.};
     std::vector<PictureOverlay> overlays;
@@ -106,8 +109,11 @@ struct PictureOptions
 // The picture of the frame as a PNG, base64 encoded, with painted colours.
 std::string render_picture(Plater &plater, size_t plate_idx, const ViewFrame &frame, unsigned int size, const PictureOptions &options = PictureOptions());
 
-// Reads "shading", "edges" and "angle_deg" of a picture into the options.
+// Reads "shading", "edges", "angle_deg", "overhangs" and "overhang_angle_deg" of a picture into the options.
 void picture_options_argument(const json &arguments, PictureOptions &options);
+
+// The angle of the process settings below which a surface counts as an overhang, in degrees from the plate.
+double support_threshold_angle();
 
 // Colour of a filament slot (counted from 1) as red, green, blue from 0 to 1.
 Vec3d slot_colour(int slot);
