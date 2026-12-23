@@ -117,7 +117,8 @@ Rules the tools follow:
   slicing, and `view_render` shows it with `overhangs`. The painting tools paint supports
   when given `support` (`enforce`, `block`, `none`) in place of `filament`; `view_render`
   with `shading` `supports` shows them. `slice_result` reports as `process_warnings` what
-  the slicing steps said, such as an object that needs supports. The tools are refused while a tool
+  the slicing steps said, and per object the number of support layers and their height
+  range; `view_render` with `sliced_supports` draws the supports a slice generated. The tools are refused while a tool
   of the 3D view is open in the window.
 
 It is switched on and off in Preferences

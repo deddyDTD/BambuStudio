@@ -63,11 +63,24 @@ its section of the specification matches the code.
   `paint_shape`, `paint_despeckle` and the new `paint_smooth` return pictures; `paint_shape`
   has a `cylinder`; `slice_result` reports the warnings of the slicing steps;
   `support_check`, `overhangs` in `view_render` and the `support` argument of the painting
-  tools are new. Syntax checked against the application headers; **not yet built and not
-  yet tried against the running window.**
-- Known gap: `plate_arrange` on one plate moved a single small object off the plate in two
-  trials. The position matches the place the arrange job gives to an item it reports as not
-  fitting. Not known yet whether the Arrange command of the window does the same.
+  tools are new. Built on Windows x64 and tried by the connected assistant: the wrapping
+  depth removed the stain behind the fist, the fill stayed on the shown surface, supports
+  could be forced and blocked, and stroke, applied fill, `through`, `filament_add`,
+  `filament_remove` and `export_gcode` worked. Left over: a cylinder with round ends, crumbs
+  after `paint_smooth`, overhangs drawn in the colour of the model, no way to see generated
+  supports, an empty `process_warnings`.
+- Answer to the fourth trial: the cylinder ends flat, `paint_smooth` removes its crumbs,
+  overhangs are drawn in magenta on paled colours, `view_render` draws generated supports
+  (`sliced_supports`) and `slice_result` lists support layers per object. Syntax checked
+  against the application headers; **not yet built and not yet tried against the running
+  window.**
+- Known gap: `process_warnings` stayed empty for a figure with overhangs and supports off.
+  Not known whether the window shows a notice in that case.
+- Known gap: `max_turn_deg` did not isolate a cuff from the hand on a smooth figure.
+- Known gap: `plate_arrange` moved a single small object off the plate right after
+  `model_import`, without arguments and with `all`; after an undo, with `plate` 1, it left
+  it in place. The position matches the place the arrange job gives to an item it reports
+  as not fitting. Cause not found.
 - Known gap: undo right after `filament_remove` brings back painting that refers to the
   removed slot.
 - Known gap: importing a 3MF that does not come from Bambu Studio opens the colour

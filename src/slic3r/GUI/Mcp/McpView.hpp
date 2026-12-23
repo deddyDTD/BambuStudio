@@ -99,7 +99,8 @@ struct PictureOptions
 {
     bool                        colours{true};    // false: every object in one grey, to read the shape alone
     bool                        supports{false};  // draw the support painting in place of the colours: forced blue, blocked red
-    bool                        overhangs{false}; // mark in orange the surface steeper than overhang_angle_deg that is not on the plate
+    bool                        overhangs{false}; // mark the surface that hangs over at less than overhang_angle_deg and is not on the plate
+    bool                        sliced_supports{false}; // draw the supports the last slicing of the plate generated, in yellow
     double                      overhang_angle_deg{30.};
     bool                        edges{false};     // draw the edges of the model sharper than edge_angle_deg
     double                      edge_angle_deg{25.};
@@ -108,6 +109,9 @@ struct PictureOptions
 
 // The picture of the frame as a PNG, base64 encoded, with painted colours.
 std::string render_picture(Plater &plater, size_t plate_idx, const ViewFrame &frame, unsigned int size, const PictureOptions &options = PictureOptions());
+
+// Number of support layers the last slicing of the plate generated; 0 when it is not sliced.
+size_t sliced_support_layers(Plater &plater, size_t plate_idx);
 
 // Reads "shading", "edges", "angle_deg", "overhangs" and "overhang_angle_deg" of a picture into the options.
 void picture_options_argument(const json &arguments, PictureOptions &options);

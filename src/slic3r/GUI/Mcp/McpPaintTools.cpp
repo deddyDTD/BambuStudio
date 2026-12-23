@@ -614,11 +614,27 @@ Coverage classify_cylinder(const WorldTriangle &t, const Vec3d &from, const Vec3
         return Coverage::Full;
     if (count > 0)
         return Coverage::Partial;
-    // No sample is inside: a large triangle may still cross the cylinder.
+    // No sample is inside: the triangle may still cross the cylinder. Its ends are flat, so only
+    // points between the two end planes count.
+    const std::array<double, 3> along = {(t[0] - from).dot(axis) / length, (t[1] - from).dot(axis) / length, (t[2] - from).dot(axis) / length};
+    if (std::max({along[0], along[1], along[2]}) < 0. || std::min({along[0], along[1], along[2]}) > 1.)
+        return Coverage::None;
     for (int step = 0; step <= 8; ++step) {
         const Vec3d on_axis = from + axis * (step / 8.);
-        if ((closest_point_on_triangle(on_axis, t[0], t[1], t[2]) - on_axis).norm() <= radius)
+        if (inside(closest_point_on_triangle(on_axis, t[0], t[1], t[2])))
             return Coverage::Partial;
+    }
+    // Where the sides of the triangle cross the end planes and the middle plane.
+    for (int side = 0; side < 3; ++side) {
+        const int    other = (side + 1) % 3;
+        const double a = along[static_cast<size_t>(side)], b = along[static_cast<size_t>(other)];
+        for (double plane : {0., 0.5, 1.}) {
+            if ((a - plane) * (b - plane) >= 0. || std::abs(b - a) < 1e-12)
+                continue;
+            const Vec3d crossing = t[static_cast<size_t>(side)] + (t[static_cast<size_t>(other)] - t[static_cast<size_t>(side)]) * ((plane - a) / (b - a));
+            if ((crossing - (from + axis * plane)).norm() <= radius)
+                return Coverage::Partial;
+        }
     }
     return Coverage::None;
 }
@@ -1356,6 +1372,73 @@ Zones find_zones(Job &job)
     return result;
 }
 
+struct Cleaning
+{
+    size_t removed{0};
+    size_t kept{0};
+    double area{0.};
+    json   examples = json::array();
+};
+
+// Gives every zone smaller than largest the colour most of its border touches, counting only
+// zones that stay. paint_with at 0 or above paints the removed zones with that slot instead,
+// for a dry run.
+void remove_small_zones(Job &job, double largest, const std::vector<char> &allowed, int paint_with, Cleaning &cleaning)
+{
+    const Zones zones     = find_zones(job);
+    const auto &neighbors = job.painter->get_neighbors();
+    const int   count     = job.painter->roots();
+    const auto  tiny      = [&](int zone) {
+        const Zone &z = zones.zones[static_cast<size_t>(zone)];
+        return z.area < largest && (allowed.empty() || allowed[static_cast<size_t>(z.state)]);
+    };
+
+    std::map<int, std::map<int, int>> votes;
+    for (int f = 0; f < count; ++f) {
+        const int zone = zones.label[static_cast<size_t>(f)];
+        if (!tiny(zone))
+            continue;
+        for (int side = 0; side < 3; ++side) {
+            const int next = neighbors[static_cast<size_t>(f)](side);
+            if (next < 0 || next >= count)
+                continue;
+            const int other = zones.label[static_cast<size_t>(next)];
+            if (other != zone && !tiny(other))
+                ++votes[zone][zones.state[static_cast<size_t>(next)]];
+        }
+    }
+    std::vector<int> new_state(zones.zones.size(), -1);
+    for (size_t zone = 0; zone < zones.zones.size(); ++zone) {
+        if (!tiny(static_cast<int>(zone)))
+            continue;
+        const auto found = votes.find(static_cast<int>(zone));
+        if (found == votes.end()) {
+            ++cleaning.kept;
+            continue;
+        }
+        int best = -1, best_votes = 0;
+        for (const auto &vote : found->second)
+            if (vote.second > best_votes) {
+                best       = vote.first;
+                best_votes = vote.second;
+            }
+        new_state[zone] = best;
+        ++cleaning.removed;
+        cleaning.area += zones.zones[zone].area;
+        if (cleaning.examples.size() < 20)
+            cleaning.examples.push_back(json{{"part", job.part_idx + 1},
+                                             {"filament", zones.zones[zone].state},
+                                             {"becomes", best},
+                                             {"area_mm2", round3(zones.zones[zone].area)},
+                                             {"position", vec3_json(zones.zones[zone].centre)}});
+    }
+    for (int f = 0; f < count; ++f) {
+        const int to = new_state[static_cast<size_t>(zones.label[static_cast<size_t>(f)])];
+        if (to >= 0)
+            job.painter->set_facet(f, static_cast<EnforcerBlockerType>(paint_with >= 0 ? paint_with : to));
+    }
+}
+
 json paint_despeckle(const json &arguments)
 {
     Plater &plater = require_plater();
@@ -1372,71 +1455,15 @@ json paint_despeckle(const json &arguments)
             throw ToolError("Argument \"max_area_mm2\" must be larger than 0 and at most 10000.");
     }
 
-    std::vector<Job> jobs = make_jobs(target);
-    const int        dry_state = dry ? unused_state(jobs) : 0;
-    size_t           removed = 0, kept = 0;
-    double           area    = 0.;
-    json             examples = json::array();
-    for (Job &job : jobs) {
-        if (job.volume->mmu_segmentation_facets.empty())
-            continue;
-        const Zones zones     = find_zones(job);
-        const auto &neighbors = job.painter->get_neighbors();
-        const int   count     = job.painter->roots();
-        const auto  tiny      = [&](int zone) {
-            const Zone &z = zones.zones[static_cast<size_t>(zone)];
-            return z.area < largest && (allowed.empty() || allowed[static_cast<size_t>(z.state)]);
-        };
-
-        // Every small zone takes the colour most of its border touches, counting only zones that stay.
-        std::map<int, std::map<int, int>> votes;
-        for (int f = 0; f < count; ++f) {
-            const int zone = zones.label[static_cast<size_t>(f)];
-            if (!tiny(zone))
-                continue;
-            for (int side = 0; side < 3; ++side) {
-                const int next = neighbors[static_cast<size_t>(f)](side);
-                if (next < 0 || next >= count)
-                    continue;
-                const int other = zones.label[static_cast<size_t>(next)];
-                if (other != zone && !tiny(other))
-                    ++votes[zone][zones.state[static_cast<size_t>(next)]];
-            }
-        }
-        std::vector<int> new_state(zones.zones.size(), -1);
-        for (size_t zone = 0; zone < zones.zones.size(); ++zone) {
-            if (!tiny(static_cast<int>(zone)))
-                continue;
-            const auto found = votes.find(static_cast<int>(zone));
-            if (found == votes.end()) {
-                ++kept;
-                continue;
-            }
-            int best = -1, best_votes = 0;
-            for (const auto &vote : found->second)
-                if (vote.second > best_votes) {
-                    best       = vote.first;
-                    best_votes = vote.second;
-                }
-            new_state[zone] = best;
-            ++removed;
-            area += zones.zones[zone].area;
-            if (examples.size() < 20)
-                examples.push_back(json{{"part", job.part_idx + 1},
-                                        {"filament", zones.zones[zone].state},
-                                        {"becomes", best},
-                                        {"area_mm2", round3(zones.zones[zone].area)},
-                                        {"position", vec3_json(zones.zones[zone].centre)}});
-        }
-        for (int f = 0; f < count; ++f) {
-            const int to = new_state[static_cast<size_t>(zones.label[static_cast<size_t>(f)])];
-            if (to >= 0)
-                job.painter->set_facet(f, static_cast<EnforcerBlockerType>(dry ? dry_state : to));
-        }
-    }
+    std::vector<Job> jobs      = make_jobs(target);
+    const int        dry_state = dry ? unused_state(jobs) : -1;
+    Cleaning         cleaning;
+    for (Job &job : jobs)
+        if (!job.volume->mmu_segmentation_facets.empty())
+            remove_small_zones(job, largest, allowed, dry_state, cleaning);
 
     bool changed = false;
-    if (!dry && removed > 0) {
+    if (!dry && cleaning.removed > 0) {
         plater.take_snapshot("Color Painting");
         for (Job &job : jobs)
             changed |= job.volume->mmu_segmentation_facets.set(*job.painter);
@@ -1446,10 +1473,10 @@ json paint_despeckle(const json &arguments)
     json result;
     result["object"]        = target.object_idx + 1;
     result["max_area_mm2"]  = largest;
-    result["zones_removed"] = removed;
-    result["area_mm2"]      = round3(area);
-    result["zones_left"]    = kept;
-    result["examples"]      = std::move(examples);
+    result["zones_removed"] = cleaning.removed;
+    result["area_mm2"]      = round3(cleaning.area);
+    result["zones_left"]    = cleaning.kept;
+    result["examples"]      = std::move(cleaning.examples);
     result["dry_run"]       = dry;
     result["changed"]       = changed;
     result["note"]          = "A removed zone took the colour most of its border touches; filament 0 is surface that is not painted. zones_left are small "
@@ -1483,8 +1510,16 @@ json paint_smooth(const json &arguments)
             throw ToolError("Argument \"radius_mm\" must be between 0.1 and 10.");
     }
 
+    double clean_below = radius * radius;
+    if (has_argument(arguments, "clean_below_mm2")) {
+        clean_below = number_argument(arguments, "clean_below_mm2");
+        if (clean_below < 0. || clean_below > 100.)
+            throw ToolError("Argument \"clean_below_mm2\" must be between 0 and 100.");
+    }
+
     std::vector<Job> jobs      = make_jobs(target);
     const int        dry_state = dry ? unused_state(jobs) : 0;
+    Cleaning         cleaning;
     size_t           changed_triangles = 0, too_large = 0;
     double           area = 0.;
     for (Job &job : jobs) {
@@ -1553,6 +1588,9 @@ json paint_smooth(const json &arguments)
             } else if (!dry)
                 painter.set_facet(f, static_cast<EnforcerBlockerType>(to));
         }
+        // The votes leave crumbs behind: zones smaller than the smoothing itself go at once.
+        if (!dry && clean_below > 0.)
+            remove_small_zones(job, clean_below, allowed, -1, cleaning);
     }
 
     bool changed = false;
@@ -1569,6 +1607,7 @@ json paint_smooth(const json &arguments)
     result["triangles_changed"] = changed_triangles;
     result["area_mm2"]          = round3(area);
     result["triangles_skipped_as_large"] = too_large;
+    result["crumbs_removed"]             = cleaning.removed;
     result["dry_run"]           = dry;
     result["changed"]           = changed;
     result["note"]              = "Border triangles took the colour covering most of the surface within radius_mm, and pieces of cut triangles were joined: "
@@ -1946,8 +1985,9 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
             "Paints the surface of an object with a filament slot, like the Color Painting tool, inside a shape given in world "
             "coordinates in mm (the coordinates object_info and view_pick report; z is the height above the plate): all (the whole "
             "surface), height (between z_min and z_max), box (between the corners min and max), sphere (center and radius) or "
-            "cylinder (everything within radius of the line from one point to another: a band around an arm or a leg, with a "
-            "clean edge all the way round; take the two points with view_pick and give a radius larger than the limb is thick). "
+            "cylinder (everything within radius of the line from one point to another, with flat ends at the two points: a band "
+            "around an arm or a leg as long as the line, with a clean edge all the way round; take the two points with view_pick "
+            "and give a radius larger than the limb is thick). "
             "With facing, only faces turned towards that direction are painted, within facing_angle_deg (default 45): [0, 0, 1] "
             "is upwards. With support in place of filament it paints supports. Triangles crossed by the edge of the shape are "
             "cut finer, down to detail_mm. Later painting covers earlier painting. dry_run and return_image answer with a "
@@ -2062,6 +2102,9 @@ void register_paint_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
                                {"part", part_property},
                                {"instance", instance_property},
                                {"radius_mm", json{{"type", "number"}, {"minimum", 0.1}, {"maximum", 10}, {"description", "Default 1."}}},
+                               {"clean_below_mm2", json{{"type", "number"}, {"minimum", 0},
+                                                        {"description", "Zones smaller than this left behind by the smoothing are removed at once, as "
+                                                                        "paint_despeckle does. Default: radius_mm squared. 0 keeps them."}}},
                                {"only_over", only_property},
                                {"dry_run", dry_property},
                                {"return_image", image_property}};

@@ -16,6 +16,7 @@
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCode/ThumbnailData.hpp"
+#include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Utils.hpp"
@@ -202,6 +203,32 @@ json slice_result(const json &arguments)
     }
     info["process_warnings"] = std::move(process);
 
+    // Per object what the slice holds, to tell where supports were made.
+    json sliced_objects = json::array();
+    if (Print *print = plate.fff_print())
+        for (const PrintObject *object : print->objects()) {
+            if (object == nullptr)
+                continue;
+            size_t support_layers = 0;
+            double lowest = 0., highest = 0.;
+            for (const SupportLayer *layer : object->support_layers()) {
+                if (layer == nullptr || (layer->support_islands.empty() && layer->base_areas.empty()))
+                    continue;
+                if (support_layers == 0)
+                    lowest = layer->print_z - layer->height;
+                highest = layer->print_z;
+                ++support_layers;
+            }
+            json item;
+            item["object"]         = object->model_object() != nullptr ? object->model_object()->name : std::string();
+            item["layers"]         = object->layer_count();
+            item["support_layers"] = support_layers;
+            if (support_layers > 0)
+                item["support_z"] = json::array({round3(lowest), round3(highest)});
+            sliced_objects.push_back(std::move(item));
+        }
+    info["sliced_objects"] = std::move(sliced_objects);
+
     info["toolpath_outside_plate"] = result->toolpath_outside;
     info["check_error_code"]       = result->gcode_check_result.error_code;
     if (result->conflict_result.has_value())
@@ -311,6 +338,12 @@ json view_render(const json &arguments)
     // Moved by the protocol layer into an image content block.
     PictureOptions options;
     picture_options_argument(arguments, options);
+    if (options.sliced_supports) {
+        const size_t layers      = sliced_support_layers(plater, index);
+        result["support_layers"] = layers;
+        if (layers == 0)
+            result["supports_note"] = "No generated supports to draw: the plate is not sliced, its slice result came from a file, or the slice made none.";
+    }
     result["_image"] = json{{"data", render_picture(plater, index, frame, size, options)}, {"mimeType", "image/png"}};
     return result;
 }
@@ -428,8 +461,12 @@ void register_slice_tools(ToolRegistry &registry, const UiRunner &run_on_ui)
                                                 {"description", "shape draws every object in one grey, to read the relief alone; supports draws the "
                                                                 "support painting, forced blue and blocked red. Default colours."}}},
                                {"overhangs", json{{"type", "boolean"},
-                                                  {"description", "Mark in orange the surface that hangs over at less than overhang_angle_deg from the plate "
-                                                                  "and does not lie on it: where supports would be needed. Default false."}}},
+                                                  {"description", "Mark in magenta the surface that hangs over at less than overhang_angle_deg from the plate "
+                                                                  "and does not lie on it, where supports would be needed; the other colours are paled. "
+                                                                  "Default false."}}},
+                               {"sliced_supports", json{{"type", "boolean"},
+                                                        {"description", "After slicing: draw in yellow the supports the slice generated, to see where they "
+                                                                        "are. The answer holds support_layers. Default false."}}},
                                {"overhang_angle_deg", json{{"type", "number"}, {"description", "Default: support_threshold_angle of the process settings."}}},
                                {"edges", json{{"type", "boolean"},
                                               {"description", "Draw over the picture the edges of the model sharper than angle_deg, and its open borders: "

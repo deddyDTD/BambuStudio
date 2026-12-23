@@ -14,6 +14,10 @@
 #include "miniz.h"
 
 #include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/ExPolygon.hpp"
+#include "libslic3r/Layer.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/Tesselate.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/TriangleMesh.hpp"
@@ -212,7 +216,9 @@ struct Canvas
 // overhang_cos above 0 marks the faces that look down more steeply than that cosine and do not lie on the plate.
 void draw_mesh(Canvas &canvas, const ViewFrame &frame, const indexed_triangle_set &its, const Transform3d &world, const Vec3d &colour, double overhang_cos = -1.)
 {
-    const Vec3d  overhang_colour(1.0, 0.50, 0.0);
+    // With overhangs marked the other colours are paled, so that the mark stands out on any filament colour.
+    const Vec3d  overhang_colour(1.0, 0.0, 0.75);
+    const Vec3d  usual = overhang_cos > 0. ? Vec3d(colour * 0.3 + Vec3d(0.5, 0.5, 0.5)) : colour;
     const double outward = world.linear().determinant() < 0. ? -1. : 1.;
     // Light from the upper left of the camera, with enough ambient light to keep shadows readable.
     const Vec3d light = (frame.to_camera + 0.35 * frame.up - 0.25 * frame.right).normalized();
@@ -232,7 +238,7 @@ void draw_mesh(Canvas &canvas, const ViewFrame &frame, const indexed_triangle_se
         const double added = 0.16 * lit * lit;
         const bool   overhang = overhang_cos > 0. && -outward * normal.z() > overhang_cos && std::min({a.z(), b.z(), c.z()}) > 0.3;
         canvas.triangle(frame.to_image(a), frame.to_image(b), frame.to_image(c), frame.depth(a), frame.depth(b), frame.depth(c),
-                        (overhang ? overhang_colour : colour) * shade + Vec3d(added, added, added));
+                        (overhang ? overhang_colour : usual) * shade + Vec3d(added, added, added));
     }
 }
 
@@ -279,7 +285,73 @@ void draw_edges(Canvas &canvas, const ViewFrame &frame, const indexed_triangle_s
     }
 }
 
+constexpr size_t SupportTrianglesHighest = 8000000;
+
+// The supports the last slicing of a plate generated, layer by layer, as a mesh in world
+// coordinates. Returns the number of support layers that hold something.
+size_t sliced_supports_mesh(PartPlate &plate, indexed_triangle_set &its)
+{
+    size_t layers = 0;
+    Print *print  = plate.fff_print();
+    if (print == nullptr)
+        return 0;
+    const auto corner = [&its](double x, double y, double z) {
+        its.vertices.emplace_back(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+        return static_cast<int>(its.vertices.size()) - 1;
+    };
+    for (const PrintObject *object : print->objects()) {
+        if (object == nullptr)
+            continue;
+        for (const PrintInstance &instance : object->instances()) {
+            const double dx = unscale<double>(instance.shift.x()), dy = unscale<double>(instance.shift.y());
+            for (const SupportLayer *layer : object->support_layers()) {
+                if (layer == nullptr)
+                    continue;
+                const double top = layer->print_z, bottom = layer->print_z - layer->height;
+                bool         any = false;
+                for (const ExPolygons *areas : {&layer->support_islands, &layer->base_areas})
+                    for (const ExPolygon &area : *areas) {
+                        any = true;
+                        const std::vector<Vec3d> flat = triangulate_expolygon_3d(area, top);
+                        for (size_t i = 0; i + 2 < flat.size(); i += 3) {
+                            const int a = corner(flat[i].x() + dx, flat[i].y() + dy, top), b = corner(flat[i + 1].x() + dx, flat[i + 1].y() + dy, top),
+                                      c = corner(flat[i + 2].x() + dx, flat[i + 2].y() + dy, top);
+                            its.indices.emplace_back(a, b, c);
+                        }
+                        // The sides, so that the layers show from a level view too.
+                        const auto wall = [&](const Polygon &outline) {
+                            for (size_t i = 0; i < outline.points.size(); ++i) {
+                                const Point &p = outline.points[i], &q = outline.points[(i + 1) % outline.points.size()];
+                                const double px = unscale<double>(p.x()) + dx, py = unscale<double>(p.y()) + dy, qx = unscale<double>(q.x()) + dx, qy = unscale<double>(q.y()) + dy;
+                                const int    a = corner(px, py, bottom), b = corner(qx, qy, bottom), c = corner(qx, qy, top), d = corner(px, py, top);
+                                its.indices.emplace_back(a, b, c);
+                                its.indices.emplace_back(a, c, d);
+                            }
+                        };
+                        if (its.indices.size() < SupportTrianglesHighest) {
+                            wall(area.contour);
+                            for (const Polygon &hole : area.holes)
+                                wall(hole);
+                        }
+                    }
+                if (any)
+                    ++layers;
+            }
+        }
+    }
+    return layers;
+}
+
 } // namespace
+
+size_t sliced_support_layers(Plater &plater, size_t plate_idx)
+{
+    PartPlate *plate = plater.get_partplate_list().get_plate(static_cast<int>(plate_idx));
+    if (plate == nullptr || !plate->is_slice_result_valid())
+        return 0;
+    indexed_triangle_set its;
+    return sliced_supports_mesh(*plate, its);
+}
 
 void picture_options_argument(const json &arguments, PictureOptions &options)
 {
@@ -290,6 +362,7 @@ void picture_options_argument(const json &arguments, PictureOptions &options)
         options.colours  = shading == "colours";
         options.supports = shading == "supports";
     }
+    options.sliced_supports    = bool_argument(arguments, "sliced_supports", false);
     options.overhangs          = bool_argument(arguments, "overhangs", false);
     options.overhang_angle_deg = support_threshold_angle();
     if (has_argument(arguments, "overhang_angle_deg")) {
@@ -580,6 +653,11 @@ std::string render_picture(Plater &plater, size_t plate_idx, const ViewFrame &fr
             draw_mesh(canvas, frame, (*per_state)[state], world, colour, overhang_cos);
         }
     });
+    if (options.sliced_supports && plate != nullptr && plate->is_slice_result_valid()) {
+        indexed_triangle_set supports;
+        if (sliced_supports_mesh(*plate, supports) > 0)
+            draw_mesh(canvas, frame, supports, Transform3d::Identity(), Vec3d(1.0, 0.88, 0.10));
+    }
     if (options.edges)
         for_each_part(plater, plate_idx, -1, [&](size_t, size_t, size_t, const ModelVolume &volume, const Transform3d &world) {
             draw_edges(canvas, frame, volume.mesh().its, world, options.edge_angle_deg, factor);
